@@ -160,3 +160,4 @@ date,symbol,theme,setup,score,entry,stop,target,qty,invested,risk_inr,reward_inr
 2026-12-02,JSWCEMENT,CEMENT,Volume Breakout,29,136.31,128.24,160.52,619,84376,4994,14983,3.0,Neutral,Yes,STOPPED,2026-12-03,128.24,-4995.33,-5.92
 2026-12-04,PARAS,DEFENCE,Volume Breakout,30,1521.3,1401.24,1881.47,41,62373,4922,14767,3.0,Neutral,Yes,,,,,
 2026-12-04,AEGISLOG,OTHER,Trend Continuation,28,1407.4,1299.36,1731.53,46,64740,4970,14910,3.0,Positive,Yes,,,,,
+2026-12-04,BALRAMCHIN,FMCG,Volume Breakout,29,721.25,670.87,872.39,99,71404,4987,14962,3.0,Positive,Yes,,,,,
