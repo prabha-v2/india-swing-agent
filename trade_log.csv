@@ -162,3 +162,4 @@ date,symbol,theme,setup,score,entry,stop,target,qty,invested,risk_inr,reward_inr
 2026-12-04,AEGISLOG,OTHER,Trend Continuation,28,1407.4,1299.36,1731.53,46,64740,4970,14910,3.0,Positive,Yes,,,,,
 2026-12-04,BALRAMCHIN,FMCG,Volume Breakout,29,721.25,670.87,872.39,99,71404,4987,14962,3.0,Positive,Yes,,,,,
 2026-12-04,SANSERA,AUTO,ATH Breakout,28,5087.5,4723.87,6178.39,13,66138,4727,14182,3.0,Positive,No,,,,,
+2026-12-04,SYRMA,ELECTRONICS,EMA20 Pullback,25,1605.7,1513.8,1881.4,54,86708,4963,14888,3.0,Positive,Yes,,,,,
