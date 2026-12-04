@@ -137,7 +137,7 @@ date,symbol,theme,setup,score,entry,stop,target,qty,invested,risk_inr,reward_inr
 2026-11-23,TCS,IT,EMA20 Pullback,25,2479.0,2344.4,2882.8,37,91723,4980,14941,3.0,Slightly Positive,Yes,,,,,
 2026-11-23,JSWINFRA,LOGISTICS,Volume Breakout,31,353.3,331.59,418.44,230,81259,4994,14983,3.0,Positive,Yes,,,,,
 2026-11-23,LTTS,INFRA,EMA20 Pullback,30,4225.0,4001.0,4897.0,22,92950,4928,14784,3.0,Positive,Yes,,,,,
-2026-11-24,LINDEINDIA,CHEM,Trend Continuation,28,6961.5,6540.0,8226.0,11,76576,4636,13910,3.0,Neutral,Yes,,,,,
+2026-11-24,LINDEINDIA,CHEM,Trend Continuation,28,6961.5,6540.0,8226.0,11,76576,4636,13910,3.0,Neutral,Yes,STOPPED,2026-12-04,6540.0,-4636.5,-6.05
 2026-11-24,BAJAJHLDNG,BANK,Trend Continuation,30,11669.0,11050.0,13526.0,8,93352,4952,14856,3.0,Neutral,No,,,,,
 2026-11-25,HDFCBANK,BANK,Trend Continuation,29,847.2,804.2,976.2,116,98275,4988,14964,3.0,Neutral,Yes,,,,,
 2026-11-25,BLUESTARCO,ELECTRICAL,Trend Continuation,28,1833.9,1714.96,2190.73,42,77024,4996,14987,3.0,Positive,Yes,,,,,
@@ -161,3 +161,4 @@ date,symbol,theme,setup,score,entry,stop,target,qty,invested,risk_inr,reward_inr
 2026-12-04,PARAS,DEFENCE,Volume Breakout,30,1521.3,1401.24,1881.47,41,62373,4922,14767,3.0,Neutral,Yes,,,,,
 2026-12-04,AEGISLOG,OTHER,Trend Continuation,28,1407.4,1299.36,1731.53,46,64740,4970,14910,3.0,Positive,Yes,,,,,
 2026-12-04,BALRAMCHIN,FMCG,Volume Breakout,29,721.25,670.87,872.39,99,71404,4987,14962,3.0,Positive,Yes,,,,,
+2026-12-04,SANSERA,AUTO,ATH Breakout,28,5087.5,4723.87,6178.39,13,66138,4727,14182,3.0,Positive,No,,,,,
