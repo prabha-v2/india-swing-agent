@@ -165,3 +165,4 @@ date,symbol,theme,setup,score,entry,stop,target,qty,invested,risk_inr,reward_inr
 2026-12-04,SYRMA,ELECTRONICS,EMA20 Pullback,25,1605.7,1513.8,1881.4,54,86708,4963,14888,3.0,Positive,Yes,,,,,
 2026-12-07,BOSCHLTD,AUTO,ATH Breakout,29,56165.0,53647.14,63718.57,1,56165,2518,7554,3.0,Positive,Yes,,,,,
 2026-12-07,GROWW,BANK,ATH Breakout,26,234.62,222.32,271.52,406,95256,4994,14981,3.0,Neutral,No,,,,,
+2026-12-07,JYOTICNC,INFRA,Squeeze Breakout,35,1153.8,1083.9,1363.5,71,81920,4963,14889,3.0,Positive,Yes,,,,,
