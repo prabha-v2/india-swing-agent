@@ -172,3 +172,5 @@ date,symbol,theme,setup,score,entry,stop,target,qty,invested,risk_inr,reward_inr
 2026-12-08,DATAPATTNS,DEFENCE,Volume Breakout,30,4894.2,4535.97,5968.89,13,63625,4657,13971,3.0,Positive,Yes,,,,,
 2026-12-08,STARHEALTH,INSURANCE,ATH Breakout,28,620.45,583.62,730.94,135,83761,4972,14916,3.0,Slightly Positive,Yes,,,,,
 2026-12-08,MCX,CAP MKT,ATH Breakout,28,4120.0,3907.0,4759.0,23,94760,4899,14697,3.0,Positive,Yes,,,,,
+2026-12-08,BEML,DEFENCE,Volume Breakout,30,2487.8,2330.3,2960.3,31,77122,4882,14648,3.0,Neutral,No,,,,,
+2026-12-08,ASAHIINDIA,AUTO,ATH Breakout,29,1224.8,1156.94,1428.37,73,89410,4954,14861,3.0,Neutral,Yes,,,,,
