@@ -10,19 +10,35 @@ from datetime import datetime, date, timezone, timedelta
 from pathlib import Path
 from io import StringIO
 
+import exits
+from exits import EXIT_RULE, PARTIAL_R, PARTIAL_FRACTION, TRAIL_ATR_MULT, MAX_HOLD_DAYS
+
 # =========================================
 # SETTINGS
 # =========================================
 
 ACCOUNT_SIZE     = 500000        # ₹5 lakh — change to your actual capital
 RISK_PER_TRADE   = 0.01          # 1% risk per trade
-RR_RATIO         = 3.0           # 3:1 reward-to-risk
 MAX_ATR_STOP     = 2.0           # Max 2x ATR stop loss
 MAX_STOP_PCT     = 0.10          # Max 10% stop from entry
 MAX_POSITION     = 2000          # Max shares per trade
-SCORE_THRESHOLD  = 20            # Min score to qualify (raised — more indicators now)
+# Trade log (Sep-Dec 2026, 120 closed signals): score <28 averaged -0.21R, 28-30 +0.05R,
+# 31+ +0.98R. Every logged signal scored 25+, so the old bar of 20 never filtered anything.
+SCORE_THRESHOLD  = 28
+# Per-setup adjustment to the bar. EMA20 Pullback (5 targets / 31 stops) and Trend
+# Continuation (2 / 20) were the weakest setups, so they must clear a higher bar.
+SETUP_THRESHOLD_ADJ = {
+    "EMA20 Pullback":     2,
+    "Trend Continuation": 2,
+}
 TOP_PICKS        = 6
 MAX_PER_SECTOR   = 2             # Max picks per theme
+
+# Entry is the live price, scored on completed daily bars. Skip a signal whose live price
+# has already run this far above the signal close, or fallen this far below it.
+MAX_CHASE_PCT    = 0.03
+MAX_FADE_PCT     = 0.04
+NSE_CLOSE_IST    = (15, 30)      # a daily bar is complete after this time
 
 # Feature flags
 EXPAND_UNIVERSE  = True          # Fetch Nifty 500 dynamically (adds ~320 extra stocks)
@@ -30,8 +46,7 @@ NEWS_SENTIMENT   = True
 CHECK_15MIN      = True
 PORTFOLIO_FILE   = "positions.csv"
 TRADE_LOG_FILE   = "trade_log.csv"
-MAX_HOLD_DAYS    = 30            # close a signal as EXPIRED if neither stop nor target hit within this many calendar days
-MIN_PERF_SAMPLE  = 8             # min unique closed signals before a setup/theme win rate is shown to Claude
+MIN_PERF_SAMPLE  = 8            # min unique closed signals before a setup/theme win rate is shown to Claude
 
 # Portfolio risk limits
 MAX_PORTFOLIO_HEAT = 0.60        # max 60% of capital deployed
@@ -46,9 +61,31 @@ IST = timezone(timedelta(hours=5, minutes=30))
 TELEGRAM_TOKEN    = os.environ.get("TELEGRAM_TOKEN", "")
 CHAT_ID           = os.environ.get("CHAT_ID", "")
 ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY", "")
-CLAUDE_MODEL      = "claude-haiku-4-5-20251001"
+CLAUDE_MODEL      = "claude-opus-5-5"
+CLAUDE_EFFORT     = "high"
 
 CACHE_FILE       = "/tmp/india_agent_cache.json"
+
+# =========================================
+# COMPLETED DAILY BARS
+# =========================================
+
+def completed_bars(df):
+    """
+    Return (bars, live_bar). During market hours yfinance's last daily row is today's
+    unfinished bar: its volume covers only part of the session, so relative volume,
+    candle shape and breakouts measured on it are wrong. Score on completed bars only;
+    live_bar (or None) still gives the current price and today's low.
+    """
+    if df is None or df.empty:
+        return df, None
+    now  = datetime.now(IST)
+    last = pd.Timestamp(df.index[-1])
+    last_date = (last.tz_convert(IST) if last.tzinfo else last).date()
+    session_over = (now.hour, now.minute) >= NSE_CLOSE_IST
+    if last_date == now.date() and not session_over:
+        return df.iloc[:-1], df.iloc[-1]
+    return df, None
 
 # =========================================
 # CACHE (avoid re-fetching fundamentals intraday)
@@ -127,6 +164,7 @@ def get_market_breadth():
             df = yf.download(sym, period="6mo", interval="1d", progress=False)
             df = df.dropna()
             df.columns = df.columns.get_level_values(0)
+            df, _ = completed_bars(df)
             if df.empty or len(df) < 50:
                 continue
             df['EMA50'] = ta.trend.ema_indicator(df['Close'], window=50)
@@ -195,6 +233,7 @@ def get_sector_rotation():
             df = yf.download(etf, period="3mo", interval="1d", progress=False)
             df = df.dropna()
             df.columns = df.columns.get_level_values(0)
+            df, _ = completed_bars(df)   # partial-day volume would skew vol_trend
             if df.empty or len(df) < 21:
                 continue
             ret_1w = float(df['Close'].pct_change(5).iloc[-1])
@@ -327,6 +366,7 @@ def get_market_regime():
     df = yf.download("^NSEI", period="1y", interval="1d", progress=False)
     df = df.dropna()
     df.columns = df.columns.get_level_values(0)
+    df, _ = completed_bars(df)
     if df.empty:
         return 'bear', 'Data error', 0
     df['EMA50']  = ta.trend.ema_indicator(df['Close'], window=50)
@@ -379,6 +419,7 @@ def sector_is_strong(theme):
         df = yf.download(etf, period="1y", interval="1d", progress=False)
         df = df.dropna()
         df.columns = df.columns.get_level_values(0)
+        df, _ = completed_bars(df)
         if df.empty or len(df) < 50:
             return True
         df['EMA50']  = ta.trend.ema_indicator(df['Close'], window=50)
@@ -412,9 +453,11 @@ def is_near_earnings(symbol, theme, days=10):
             if 'Earnings Date' not in cal.index:
                 return False
             earn_date = pd.Timestamp(cal.loc['Earnings Date'].iloc[0]).date()
-        diff = abs((earn_date - datetime.now().date()).days)
-        if diff <= days:
-            print(f"⚠️ {symbol} earnings in {diff} days — skip")
+        # Look ahead only. A result already out is a known event, and post-earnings
+        # moves are some of the best swing setups; the old abs() skipped them for 10 days.
+        days_until = (earn_date - datetime.now(IST).date()).days
+        if 0 <= days_until <= days:
+            print(f"⚠️ {symbol} earnings in {days_until} days — skip")
             return True
     except Exception:
         pass
@@ -472,7 +515,9 @@ def get_news_sentiment(symbol):
 # 15-MIN CONFIRMATION (NSE intraday)
 # =========================================
 
-def passes_15min_check(symbol, daily_entry):
+def passes_15min_check(symbol, signal_close):
+    """15-min confirmation. Drift is measured from the signal (last completed) close."""
+    daily_entry = signal_close
     try:
         df = yf.download(symbol, period="5d", interval="15m", progress=False)
         if df is None or df.empty or len(df) < 30:
@@ -587,8 +632,61 @@ TRADE_LOG_FIELDS = [
     'entry', 'stop', 'target', 'qty', 'invested',
     'risk_inr', 'reward_inr', 'rr',
     'news_sentiment', 'confirmed_15m',
-    'outcome', 'outcome_date', 'exit_price', 'pnl_inr', 'pnl_pct'
+    'outcome', 'outcome_date', 'exit_price', 'pnl_inr', 'pnl_pct',
+    # Added with the scale-out/trailing exit. 'target' holds the partial-profit price for
+    # "scale_trail" rows and the fixed 3R target for older "3R" rows.
+    'exit_rule', 'partial_date', 'trail_stop', 'r_multiple',
 ]
+
+
+def _read_log_rows():
+    with open(TRADE_LOG_FILE, newline='') as f:
+        reader = csv.DictReader(f)
+        return list(reader), (reader.fieldnames or [])
+
+
+def _write_log_rows(rows):
+    with open(TRADE_LOG_FILE, 'w', newline='') as f:
+        writer = csv.DictWriter(f, fieldnames=TRADE_LOG_FIELDS, extrasaction='ignore')
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def _r_of(row):
+    """R multiple of a closed row: from the column, else from its prices (older rows)."""
+    try:
+        if str(row.get('r_multiple', '')).strip():
+            return float(row['r_multiple'])
+        entry, stop = float(row['entry']), float(row['stop'])
+        return (float(row['exit_price']) - entry) / (entry - stop)
+    except (TypeError, ValueError, KeyError, ZeroDivisionError):
+        return None
+
+
+def ensure_log_schema():
+    """
+    Bring trade_log.csv up to TRADE_LOG_FIELDS. Rows logged before the exit change are
+    marked exit_rule=3R, so they keep closing under the rule they were alerted with, and
+    closed ones get their R multiple filled in.
+    """
+    if not Path(TRADE_LOG_FILE).exists():
+        return
+    try:
+        rows, fields = _read_log_rows()
+    except Exception as e:
+        print(f"⚠️ Could not read trade log: {e}")
+        return
+    if fields == TRADE_LOG_FIELDS:
+        return
+    for row in rows:
+        if not (row.get('exit_rule') or '').strip():
+            row['exit_rule'] = '3R'
+        if (row.get('outcome') or '').strip() and not (row.get('r_multiple') or '').strip():
+            r = _r_of(row)
+            row['r_multiple'] = round(r, 2) if r is not None else ''
+    _write_log_rows(rows)
+    print(f"📋 {TRADE_LOG_FILE}: upgraded to the current columns ({len(rows)} rows)")
+
 
 def log_picks(picks, confirmed_map, sentiment_map):
     """Append picks to trade_log.csv.
@@ -603,11 +701,11 @@ def log_picks(picks, confirmed_map, sentiment_map):
     open_syms   = set()
     if file_exists:
         try:
-            with open(log_file, newline='') as f:
-                for row in csv.DictReader(f):
-                    existing.add((row.get('date',''), row.get('symbol','')))
-                    if not row.get('outcome', '').strip():
-                        open_syms.add(row.get('symbol',''))
+            rows, _ = _read_log_rows()
+            for row in rows:
+                existing.add((row.get('date',''), row.get('symbol','')))
+                if not (row.get('outcome') or '').strip():
+                    open_syms.add(row.get('symbol',''))
         except Exception:
             pass
     logged = 0
@@ -619,7 +717,6 @@ def log_picks(picks, confirmed_map, sentiment_map):
             sym = pick['Symbol']
             if (today_str, sym) in existing or sym in open_syms:
                 continue  # already logged today, or an earlier signal is still open
-            rr = round(pick['Reward₹'] / pick['Risk₹'], 2) if pick['Risk₹'] > 0 else 0
             writer.writerow({
                 'date':           today_str,
                 'symbol':         sym,
@@ -633,7 +730,7 @@ def log_picks(picks, confirmed_map, sentiment_map):
                 'invested':       int(pick['Invested']),
                 'risk_inr':       int(pick['Risk₹']),
                 'reward_inr':     int(pick['Reward₹']),
-                'rr':             rr,
+                'rr':             PARTIAL_R,
                 'news_sentiment': sentiment_map.get(sym, ('', 'N/A', []))[1],
                 'confirmed_15m':  'Yes' if confirmed_map.get(sym, (True,''))[0] else 'No',
                 'outcome':        '',
@@ -641,33 +738,35 @@ def log_picks(picks, confirmed_map, sentiment_map):
                 'exit_price':     '',
                 'pnl_inr':        '',
                 'pnl_pct':        '',
+                'exit_rule':      EXIT_RULE,
+                'partial_date':   '',
+                'trail_stop':     pick['Stop'],
+                'r_multiple':     '',
             })
             logged += 1
     print(f"📋 Logged {logged} new picks to {TRADE_LOG_FILE} ({len(picks) - logged} already open/logged)")
 
+
 def update_trade_outcomes():
     """
-    For every open trade in trade_log.csv (outcome == ''), walk the daily bars
-    after the signal date and record the first stop or target hit (stop checked
-    first when both fall in one bar; gaps fill at the open). Signals that hit
-    neither within MAX_HOLD_DAYS are closed as EXPIRED at the latest close.
+    Replay every open signal in trade_log.csv through its exit rule (exits.py), using the
+    daily bars after the signal day. Closes signals that exited, records partial-profit
+    dates and the current trailing stop on open ones, and returns a list of one-line
+    events (partial taken, stop moved, closed) for the Telegram summary.
     """
-    log_file = Path(TRADE_LOG_FILE)
-    if not log_file.exists():
-        return
-    rows    = []
-    updated = 0
-    today   = datetime.now(IST).replace(tzinfo=None)
+    if not Path(TRADE_LOG_FILE).exists():
+        return []
     try:
-        with open(log_file, newline='') as f:
-            rows = list(csv.DictReader(f))
+        rows, _ = _read_log_rows()
     except Exception as e:
         print(f"⚠️ Could not read trade log: {e}")
-        return
+        return []
 
-    # One download per symbol, covering its oldest open signal
-    open_rows = [r for r in rows if not r.get('outcome', '').strip() and r.get('symbol')]
-    earliest  = {}
+    today     = pd.Timestamp(datetime.now(IST).date())
+    open_rows = [r for r in rows if not (r.get('outcome') or '').strip() and r.get('symbol')]
+
+    # One download per symbol, starting early enough to have ATR(14) on the first bar
+    earliest = {}
     for r in open_rows:
         d = r.get('date', '')
         if d and (r['symbol'] not in earliest or d < earliest[r['symbol']]):
@@ -675,93 +774,115 @@ def update_trade_outcomes():
     bars = {}
     for sym, d in earliest.items():
         fetch_sym = sym if sym.endswith('.NS') else f"{sym}.NS"
+        start = (pd.Timestamp(d) - timedelta(days=45)).strftime('%Y-%m-%d')
         try:
-            df = yf.download(fetch_sym, start=d, interval="1d", progress=False)
+            df = yf.download(fetch_sym, start=start, interval="1d", progress=False)
             if df is None or df.empty:
                 continue
             df = df.dropna()
             df.columns = df.columns.get_level_values(0)
-            bars[sym] = df
+            df, _ = completed_bars(df)   # never exit on an unfinished bar
+            bars[sym] = exits.add_atr(df)
         except Exception as e:
             print(f"  ⚠️ {sym} outcome check failed: {e}")
 
+    events  = []
+    changed = False
     for row in open_rows:
-        sym    = row['symbol']
-        entry  = float(row.get('entry', 0) or 0)
-        stop   = float(row.get('stop', 0) or 0)
-        target = float(row.get('target', 0) or 0)
-        qty    = int(float(row.get('qty', 0) or 0))
-        df     = bars.get(sym)
+        sym = row['symbol']
+        df  = bars.get(sym)
+        try:
+            entry = float(row.get('entry') or 0)
+            stop  = float(row.get('stop') or 0)
+            qty   = int(float(row.get('qty') or 0))
+        except ValueError:
+            continue
         if entry <= 0 or df is None:
             continue
+        rule     = (row.get('exit_rule') or '3R').strip()
+        sig_date = pd.Timestamp(row['date'])
+        # Bars after the signal day only — the signal-day bar includes prices from before the alert
+        after = df[df.index.normalize() > sig_date]
         try:
-            sig_date = pd.Timestamp(row['date'])
-            # Bars after the signal day only — the signal-day bar includes prices from before the alert
-            after = df[df.index.normalize() > sig_date]
-            outcome, exit_price, exit_date = '', None, None
-            for ts, bar in after.iterrows():
-                o, hi, lo = float(bar['Open']), float(bar['High']), float(bar['Low'])
-                if lo <= stop:
-                    outcome, exit_price = 'STOPPED', min(o, stop)
-                elif hi >= target:
-                    outcome, exit_price = 'TARGET HIT', max(o, target)
-                if outcome:
-                    exit_date = ts
-                    break
-            close = float(df['Close'].iloc[-1])
-            if not outcome and (today - sig_date).days >= MAX_HOLD_DAYS and not after.empty:
-                outcome, exit_price, exit_date = 'EXPIRED', close, after.index[-1]
-            if outcome:
-                exit_price = round(exit_price, 2)
-                pnl_inr = round((exit_price - entry) * qty, 2)
-                pnl_pct = round((exit_price - entry) / entry * 100, 2)
-                row['outcome']      = outcome
-                row['outcome_date'] = exit_date.strftime('%Y-%m-%d')
-                row['exit_price']   = exit_price
-                row['pnl_inr']      = pnl_inr
-                row['pnl_pct']      = pnl_pct
-                updated += 1
-                emoji = {"TARGET HIT": "✅", "STOPPED": "❌"}.get(outcome, "⌛")
-                print(f"  {emoji} {sym}: {outcome} | P&L ₹{pnl_inr:+.0f} ({pnl_pct:+.1f}%)")
-            else:
-                unreal = round((close - entry) * qty, 2)
-                unreal_pct = round((close - entry) / entry * 100, 2)
-                print(f"  🔄 {sym}: open | ₹{close:.2f} | unrealized ₹{unreal:+.0f} ({unreal_pct:+.1f}%)")
+            res = exits.simulate_exit(after, entry, stop, rule=rule,
+                                      start_date=sig_date, today=today)
         except Exception as e:
             print(f"  ⚠️ {sym} outcome check failed: {e}")
-    if updated > 0:
+            continue
+        if res is None:
+            continue
+
+        if res['partial_date'] is not None and not (row.get('partial_date') or '').strip():
+            row['partial_date'] = pd.Timestamp(res['partial_date']).strftime('%Y-%m-%d')
+            changed = True
+            if res['status'] == 'OPEN':
+                events.append(f"💰 {sym}: partial hit ₹{res['partial_price']:.2f} — "
+                              f"book {int(PARTIAL_FRACTION*100)}%, stop → ₹{entry:.2f} (breakeven)")
+
+        if res['status'] != 'OPEN':
+            exit_price = round(res['exit_price'], 2)
+            r_mult     = round(res['r_multiple'], 2)
+            row['outcome']      = res['status']
+            row['outcome_date'] = pd.Timestamp(res['exit_date']).strftime('%Y-%m-%d')
+            row['exit_price']   = exit_price
+            row['pnl_inr']      = round((exit_price - entry) * qty, 2)
+            row['pnl_pct']      = round((exit_price - entry) / entry * 100, 2)
+            row['r_multiple']   = r_mult
+            row['trail_stop']   = ''
+            changed = True
+            emoji = {"TARGET HIT": "✅", "TRAILED": "✅", "STOPPED": "❌"}.get(res['status'], "⌛")
+            line  = f"{emoji} {sym}: {res['status']} at ₹{exit_price:.2f} avg | {r_mult:+.2f}R"
+            print(f"  {line} | P&L ₹{row['pnl_inr']:+.0f}")
+            events.append(line)
+        else:
+            close = res['last_close'] if res['last_close'] is not None else entry
+            new_stop = round(res['stop'], 2)
+            try:
+                old_stop = float(row.get('trail_stop') or stop)
+            except ValueError:
+                old_stop = stop
+            if rule != '3R' and new_stop > old_stop + 0.005:
+                row['trail_stop'] = new_stop
+                changed = True
+                if res['partial_date'] is not None and new_stop > entry:
+                    events.append(f"🔼 {sym}: trail stop ₹{old_stop:.2f} → ₹{new_stop:.2f}")
+            unreal_r = (close - entry) / (entry - stop)
+            print(f"  🔄 {sym}: open | ₹{close:.2f} ({unreal_r:+.2f}R) | stop ₹{new_stop:.2f}"
+                  + (" | partial taken" if res['partial_date'] is not None else ""))
+
+    if changed:
         try:
-            with open(log_file, 'w', newline='') as f:
-                writer = csv.DictWriter(f, fieldnames=TRADE_LOG_FIELDS)
-                writer.writeheader()
-                writer.writerows(rows)
-            print(f"📋 Updated {updated} trade outcome(s) in {TRADE_LOG_FILE}")
+            _write_log_rows(rows)
+            print(f"📋 Updated {TRADE_LOG_FILE}")
         except Exception as e:
             print(f"⚠️ Could not write trade log: {e}")
+    return events
+
+
+def _closed_unique(df):
+    """Closed signals, each exit counted once (older logs re-logged the same open signal
+    every run; those copies all close on the same day with the same result)."""
+    closed = df[df["outcome"].fillna("").astype(str).str.strip() != ""].copy()
+    closed = closed.sort_values("date").drop_duplicates(["symbol", "outcome", "outcome_date"])
+    closed["R"] = [_r_of(r) for r in closed.to_dict("records")]
+    return closed.dropna(subset=["R"])
+
 
 def print_trade_stats():
-    log_file = Path(TRADE_LOG_FILE)
-    if not log_file.exists():
+    if not Path(TRADE_LOG_FILE).exists():
         return
     try:
-        with open(log_file, newline='') as f:
-            rows = list(csv.DictReader(f))
+        closed = _closed_unique(pd.read_csv(TRADE_LOG_FILE, dtype=str))
     except Exception:
         return
-    closed  = [r for r in rows if r.get('outcome','').strip() in ('TARGET HIT','STOPPED')]
-    expired = sum(1 for r in rows if r.get('outcome', '').strip() == 'EXPIRED')
-    if not closed:
+    if closed.empty:
         return
-    wins  = [r for r in closed if r['outcome'] == 'TARGET HIT']
-    total = len(closed)
-    win_r = len(wins) / total * 100
-    try:
-        pnls = [float(r['pnl_inr']) for r in closed if r.get('pnl_inr')]
-        net  = sum(pnls)
-        avg  = net / len(pnls) if pnls else 0
-        print(f"\n📈 Trade History: {total} closed | Win rate: {win_r:.0f}% | Net P&L: ₹{net:+,.0f} | Avg: ₹{avg:+.0f} | Expired: {expired}")
-    except Exception:
-        print(f"\n📈 Trade History: {total} closed | Win rate: {win_r:.0f}% | Expired: {expired}")
+    n   = len(closed)
+    win = (closed["R"] > 0).mean() * 100
+    print(f"\n📈 Trade History: {n} closed | Win rate: {win:.0f}% | "
+          f"Avg: {closed['R'].mean():+.2f}R | Total: {closed['R'].sum():+.1f}R")
+    for rule, g in closed.groupby(closed["exit_rule"].fillna("3R")):
+        print(f"   {rule:12} {len(g):3} closed | win {(g['R'] > 0).mean()*100:.0f}% | avg {g['R'].mean():+.2f}R")
 
 # =========================================
 # MAIN TECHNICAL SCANNER
@@ -774,11 +895,20 @@ def check_stock(symbol, nifty_df, hot_sectors, threshold=SCORE_THRESHOLD, risk_p
             return None
         df = df.dropna()
         df.columns = df.columns.get_level_values(0)
+        df, live_bar = completed_bars(df)
         if df.empty or len(df) < 200:
             return None
 
-        price = float(df['Close'].iloc[-1])
+        signal_close = float(df['Close'].iloc[-1])
+        live_price   = float(live_bar['Close']) if live_bar is not None else signal_close
+        price = live_price
         if price < 20.0:
+            return None
+
+        # The setup is judged on the last completed bar; skip it if the live price has
+        # already run away from that close (chasing) or broken down from it.
+        drift = (live_price - signal_close) / signal_close
+        if drift > MAX_CHASE_PCT or drift < -MAX_FADE_PCT:
             return None
 
         avg_turnover = float(df['Close'].iloc[-20:].mean() * df['Volume'].iloc[-20:].mean())
@@ -992,11 +1122,9 @@ def check_stock(symbol, nifty_df, hot_sectors, threshold=SCORE_THRESHOLD, risk_p
         else:
             setup = "Trend Continuation"
 
-        # Breakout setups have hard price+volume proof — lower their bar by 4 pts
-        if setup in ("Volume Breakout", "ATH Breakout", "Squeeze Breakout"):
-            effective_threshold = threshold - 4
-        else:
-            effective_threshold = threshold
+        # Breakouts no longer get a lower bar (it was 4 pts below, set when scores ran
+        # lower); the weakest setups in the trade log must clear a higher one.
+        effective_threshold = threshold + SETUP_THRESHOLD_ADJ.get(setup, 0)
 
         # Momentum alert: strong volume breakout near 52w high, even below threshold
         is_momentum_alert = (
@@ -1011,9 +1139,12 @@ def check_stock(symbol, nifty_df, hot_sectors, threshold=SCORE_THRESHOLD, risk_p
             return None
 
         # ---- POSITION SIZING ----
-        entry        = float(latest['Close'])
+        # Entry at the live price; the stop also respects today's low so far.
+        entry        = live_price
         atr          = float(latest['ATR'])
         five_bar_low = float(df['Low'].iloc[-5:].min())
+        if live_bar is not None:
+            five_bar_low = min(five_bar_low, float(live_bar['Low']))
         atr_stop     = entry - (MAX_ATR_STOP * atr)
         stop         = max(five_bar_low, atr_stop)
         risk         = entry - stop
@@ -1026,7 +1157,8 @@ def check_stock(symbol, nifty_df, hot_sectors, threshold=SCORE_THRESHOLD, risk_p
         if qty <= 0:
             return None
 
-        target   = entry + (risk * RR_RATIO)
+        # "Target" is now the partial-profit level; the rest of the position is trailed
+        target   = entry + (risk * PARTIAL_R)
         invested = round(entry * qty, 0)
         acct_pct = round((invested / ACCOUNT_SIZE) * 100, 1)
 
@@ -1068,6 +1200,8 @@ def check_stock(symbol, nifty_df, hot_sectors, threshold=SCORE_THRESHOLD, risk_p
             "Move3d":    f"{move_3d:+.1%}",
             "MomentumAlert": is_momentum_alert and score < effective_threshold,
             "Entry":     round(entry, 2),
+            "SignalClose": round(signal_close, 2),
+            "ATR":       round(atr, 2),
             "Stop":      round(float(stop), 2),
             "Target":    round(float(target), 2),
             "StopPct":   round((entry - float(stop)) / entry * 100, 1),
@@ -1088,35 +1222,34 @@ def check_stock(symbol, nifty_df, hot_sectors, threshold=SCORE_THRESHOLD, risk_p
 # =========================================
 
 def get_recent_performance(n_days: int = 60) -> dict:
-    """Read trade_log.csv and compute signal quality stats for the last n_days."""
+    """
+    Signal quality for the last n_days, in R. Every closed outcome counts (the old version
+    left EXPIRED out, which hid a third of the results); a win is any exit above 0R.
+    """
     path = Path(TRADE_LOG_FILE)
     if not path.exists():
         return {}
     try:
-        df = pd.read_csv(path)
+        df = pd.read_csv(path, dtype=str)
         if df.empty or "outcome" not in df.columns:
             return {}
-        df["date"]  = pd.to_datetime(df["date"], errors="coerce")
-        cutoff      = datetime.now(IST).replace(tzinfo=None) - timedelta(days=n_days)
-        recent      = df[df["date"] >= cutoff].copy()
-        closed      = recent[recent["outcome"].isin(["TARGET HIT", "STOPPED"])].copy()
-        # Older logs re-logged the same open signal each run; those copies all close on
-        # the same day with the same result, so count each such exit once
-        closed      = closed.sort_values("date").drop_duplicates(["symbol", "outcome", "outcome_date"])
+        df["date"] = pd.to_datetime(df["date"], errors="coerce")
+        cutoff     = datetime.now(IST).replace(tzinfo=None) - timedelta(days=n_days)
+        recent     = df[df["date"] >= cutoff].copy()
+        closed     = _closed_unique(recent)
 
         def stats(rows):
             total = len(rows)
-            wins  = int((rows["outcome"] == "TARGET HIT").sum())
+            wins  = int((rows["R"] > 0).sum())
             return {"trades": total, "wins": wins,
-                    "win_rate": round(wins / total, 2) if total > 0 else None}
+                    "win_rate": round(wins / total, 2) if total else None,
+                    "avg_r":    round(float(rows["R"].mean()), 2) if total else None}
 
-        by_setup  = {g: stats(gdf) for g, gdf in closed.groupby("setup")  if len(gdf) >= MIN_PERF_SAMPLE}
-        by_theme  = {g: stats(gdf) for g, gdf in closed.groupby("theme")  if len(gdf) >= MIN_PERF_SAMPLE}
+        by_setup = {g: stats(gdf) for g, gdf in closed.groupby("setup") if len(gdf) >= MIN_PERF_SAMPLE}
+        by_theme = {g: stats(gdf) for g, gdf in closed.groupby("theme") if len(gdf) >= MIN_PERF_SAMPLE}
 
         last5  = closed.sort_values("outcome_date").tail(5)
-        streak = " → ".join(
-            "✅W" if r == "TARGET HIT" else "❌L" for r in last5["outcome"]
-        ) if not last5.empty else "No closed trades yet"
+        streak = " → ".join(f"{r:+.1f}R" for r in last5["R"]) if not last5.empty else "No closed trades yet"
 
         return {
             "window_days":   n_days,
@@ -1135,6 +1268,43 @@ def get_recent_performance(n_days: int = 60) -> dict:
 # CLAUDE REASONING LAYER
 # =========================================
 
+CLAUDE_OUTPUT_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "market_read": {"type": "string"},
+        "picks": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "symbol":     {"type": "string"},
+                    "conviction": {"type": "string", "enum": ["high", "medium", "low"]},
+                    "reason":     {"type": "string"},
+                },
+                "required": ["symbol", "conviction", "reason"],
+                "additionalProperties": False,
+            },
+        },
+        "skip": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "symbol": {"type": "string"},
+                    "reason": {"type": "string"},
+                },
+                "required": ["symbol", "reason"],
+                "additionalProperties": False,
+            },
+        },
+        "overall_confidence": {"type": "string", "enum": ["high", "medium", "low"]},
+        "confidence_reason":  {"type": "string"},
+    },
+    "required": ["market_read", "picks", "skip", "overall_confidence", "confidence_reason"],
+    "additionalProperties": False,
+}
+
+
 def claude_reason_india(candidates: list, market_ctx: dict, perf: dict) -> dict:
     """
     Send India scan candidates + market context + recent performance to Claude.
@@ -1152,19 +1322,21 @@ def claude_reason_india(candidates: list, market_ctx: dict, perf: dict) -> dict:
     perf_lines = []
     if perf:
         overall = perf.get("overall", {})
-        wr      = overall.get("win_rate")
         n       = overall.get("trades", 0)
-        perf_lines.append(
-            f"Overall win rate (last {perf.get('window_days',60)}d): "
-            + (f"{int(wr*100)}% across {n} closed signals" if wr is not None else "Not enough data yet")
-        )
+        if overall.get("win_rate") is not None:
+            perf_lines.append(
+                f"Overall (last {perf.get('window_days', 60)}d): {n} closed signals, "
+                f"{int(overall['win_rate']*100)}% closed above 0R, average {overall['avg_r']:+.2f}R"
+            )
+        else:
+            perf_lines.append("Overall: not enough data yet")
         for grp_name, grp_data in [("setup", perf.get("by_setup", {})),
                                     ("theme", perf.get("by_theme",  {}))]:
             if grp_data:
-                perf_lines.append(f"Win rate by {grp_name}:")
-                for s, v in sorted(grp_data.items(), key=lambda x: -(x[1].get("win_rate") or 0)):
-                    perf_lines.append(f"  {s}: {int(v['win_rate']*100)}% ({v['wins']}/{v['trades']})")
-        perf_lines.append(f"Recent streak (last 5 closed): {perf.get('recent_streak','N/A')}")
+                perf_lines.append(f"By {grp_name} (average R, win rate):")
+                for s, v in sorted(grp_data.items(), key=lambda x: -(x[1].get("avg_r") or 0)):
+                    perf_lines.append(f"  {s}: {v['avg_r']:+.2f}R, {int(v['win_rate']*100)}% ({v['wins']}/{v['trades']})")
+        perf_lines.append(f"Last 5 closed: {perf.get('recent_streak', 'N/A')}")
 
     cand_lines = []
     for i, c in enumerate(candidates, 1):
@@ -1172,13 +1344,17 @@ def claude_reason_india(candidates: list, market_ctx: dict, perf: dict) -> dict:
             f"{i}. {c['Symbol']} [{c['Theme']}] | {c['Setup']} | "
             f"Score:{c['Score']} RVOL:{c['RVOL']}x RSI:{c['RSI']} "
             f"MACD:{c['MACD']} OBV:{c['OBV']} ADX:{c['ADX']} "
-            f"Entry:₹{c['Entry']} Stop:₹{c['Stop']} Target:₹{c['Target']} "
+            f"Entry:₹{c['Entry']} Stop:₹{c['Stop']} Partial:₹{c['Target']} "
             f"Extension:{c['Extension']}"
         )
 
     prompt = f"""You are a professional Indian stock market swing trading analyst (NSE/BSE).
-The user reviews these alerts and decides which trades to actually take — NOT every signal.
-Your job: prioritise and explain the WHY using real performance data.
+The user reviews these alerts and decides which trades to actually take, not every signal.
+Your job is to prioritise them and explain why, using the performance data below.
+
+EXIT PLAN FOR EVERY SIGNAL: sell {int(PARTIAL_FRACTION*100)}% at {PARTIAL_R}R ("Partial"), then move
+the stop to entry and trail the rest {TRAIL_ATR_MULT}x ATR below the highest high, closing after
+{MAX_HOLD_DAYS} days. So favour candidates likely to trend for weeks, not just pop for a day.
 
 MARKET CONDITIONS:
 - NIFTY: {market_ctx.get('regime', 'N/A')}
@@ -1186,53 +1362,59 @@ MARKET CONDITIONS:
 - Breadth: {market_ctx.get('breadth_label', 'N/A')} ({market_ctx.get('breadth', 'N/A')}% above EMA50)
 - Hot themes: {market_ctx.get('hot_str', 'None')}
 
-RECENT SIGNAL PERFORMANCE (last 60 days — screener accuracy, not user P&L; unique signals only,
-setups/themes with fewer than {MIN_PERF_SAMPLE} closed signals are omitted as too small to judge):
+RECENT SIGNAL PERFORMANCE (last 60 days; screener results, not the user's P&L; unique signals;
+R = profit divided by the initial risk; setups/themes with fewer than {MIN_PERF_SAMPLE} closed
+signals are left out as too small to judge):
 {chr(10).join(perf_lines) if perf_lines else 'No performance data yet.'}
 
-TODAY'S CANDIDATES ({len(candidates)} stocks):
+TODAY'S CANDIDATES ({len(candidates)} stocks; scored on completed daily bars, entry at the live price):
 {chr(10).join(cand_lines)}
 
-Respond ONLY with a valid JSON object — no markdown fences, no extra text:
-{{
-  "market_read": "<2 sentences: NIFTY/sector tone and what it means for swing trades today>",
-  "picks": [
-    {{"symbol": "TICKER", "conviction": "high|medium|low",
-      "reason": "<1-2 sentences referencing indicators AND recent performance data>"}}
-  ],
-  "skip": [
-    {{"symbol": "TICKER", "reason": "<1 sentence why you'd pass>"}}
-  ],
-  "overall_confidence": "high|medium|low",
-  "confidence_reason": "<one sentence>"
-}}
-
-Rules:
-- picks: top 3-5 by conviction. Downweight setups/themes with poor recent win rate.
-- skip: list candidates to avoid (sector weakness, poor setup history, overextension).
-  Only skip on setup/theme history when that setup/theme is clearly worse than the overall win rate —
-  if every category is weak, the history doesn't separate candidates, so judge on the indicators instead.
+How to answer:
+- picks: your top 3-5 by conviction, each with a 1-2 sentence reason that cites actual indicator
+  values and, where it applies, the performance data.
+- skip: candidates you would avoid (sector weakness, poor setup history, overextension), one sentence each.
+  Skip on setup/theme history only when that group is clearly worse than the overall average R. If every
+  group is weak, history doesn't separate the candidates, so judge on the indicators instead.
   Skipped stocks are moved to the back of the list and shown with your reason as a caution.
-- Be specific — use actual indicator values and performance stats.
-- India context: prefer stocks with strong sector tailwinds (defence, pharma, IT rotation).
+- market_read: 2 sentences on the NIFTY/sector tone and what it means for swing trades today.
+- overall_confidence with a one-sentence confidence_reason.
+- India context: weigh sector tailwinds (e.g. defence, pharma, IT rotation).
 """
     try:
         client   = anthropic.Anthropic(api_key=ANTHROPIC_API_KEY)
-        response = client.messages.create(
-            model=CLAUDE_MODEL, max_tokens=1024,
+        # Structured output guarantees valid JSON in the schema. Server-side fallback re-runs
+        # the request on another model if this one declines it, instead of returning nothing.
+        response = client.beta.messages.create(
+            model=CLAUDE_MODEL,
+            max_tokens=16000,
+            betas=["server-side-fallback-2026-07-01"],
+            fallbacks="default",
+            output_config={
+                "effort": CLAUDE_EFFORT,
+                "format": {"type": "json_schema", "schema": CLAUDE_OUTPUT_SCHEMA},
+            },
             messages=[{"role": "user", "content": prompt}],
         )
-        text = response.content[0].text.strip()
-        if text.startswith("```"):
-            text = text.split("```")[1]
-            if text.startswith("json"):
-                text = text[4:]
+        if response.stop_reason == "refusal":
+            print("  ⚠️ Claude declined the request — continuing without Claude ranking")
+            return {}
+        if response.stop_reason == "max_tokens":
+            print("  ⚠️ Claude hit max_tokens — continuing without Claude ranking")
+            return {}
+        text = next((b.text for b in response.content if b.type == "text"), "")
         return json.loads(text)
     except json.JSONDecodeError as e:
         print(f"  ⚠️ Claude JSON parse error: {e}")
         return {}
+    except anthropic.APIConnectionError as e:
+        print(f"  ⚠️ Claude API unreachable: {e}")
+        return {}
+    except anthropic.APIStatusError as e:
+        print(f"  ⚠️ Claude API error {e.status_code}: {e.message}")
+        return {}
     except Exception as e:
-        print(f"  ⚠️ Claude API error: {e}")
+        print(f"  ⚠️ Claude call failed: {e}")
         return {}
 
 
@@ -1584,8 +1766,16 @@ def run_agent():
 
     # ---- Step 0: Check open trade outcomes ----
     print("\nChecking open trade outcomes...")
-    update_trade_outcomes()
+    ensure_log_schema()
+    exit_events = update_trade_outcomes()
     print_trade_stats()
+    # Partial hits, stop moves and exits since the last run, so the alerts can be managed
+    # with the scale-out/trailing plan. Only changes are listed, so nothing repeats.
+    if exit_events:
+        send_telegram(
+            f"📒 Signal updates — {now_ist.strftime('%d %b %H:%M')} IST\n"
+            + "\n".join(exit_events)
+        )
 
     # ---- Step 1: Market regime ----
     regime, regime_label, regime_multiplier = get_market_regime()
@@ -1661,6 +1851,7 @@ def run_agent():
         return
     nifty_df = nifty_df.dropna()
     nifty_df.columns = nifty_df.columns.get_level_values(0)
+    nifty_df, _ = completed_bars(nifty_df)   # same bars as the stocks, for relative strength
 
     # ---- Step 4: Scan ----
     picks          = []
@@ -1722,8 +1913,8 @@ def run_agent():
     if not picks:
         send_telegram(
             f"🔍 India Scan — {now_ist.strftime('%d %b %Y %H:%M')} IST\n"
-            f"✅ NIFTY bullish | Breadth: {breadth_label} ({breadth}%)\n"
-            f"No high-quality setups found — wait for next scan."
+            f"NIFTY: {regime_label} | Breadth: {breadth_label} ({breadth}%)\n"
+            f"No setups cleared the score bar ({active_threshold}+) — wait for next scan."
         )
         return
 
@@ -1797,7 +1988,7 @@ def run_agent():
             print(f"  📰 {sym} news: {nl} (score {ns:+d})")
             time.sleep(0.3)
         if CHECK_15MIN and not pick.get('MomentumAlert'):
-            ok, reason = passes_15min_check(sym_ns, pick['Entry'])
+            ok, reason = passes_15min_check(sym_ns, pick['SignalClose'])
             confirmed_map[sym] = (ok, reason)
             print(f"  {'✅' if ok else '❌'} {sym} 15m: {reason}")
             time.sleep(0.5)
@@ -1830,7 +2021,6 @@ def run_agent():
     # --- Quality picks (Claude-ranked) ---
     for pick in top_picks:
         sym = pick['Symbol']
-        rr  = round(pick['Reward₹'] / pick['Risk₹'], 1) if pick['Risk₹'] > 0 else 0
 
         ns, nl, headlines = sentiment_map.get(sym, (0, "N/A", []))
         news_emoji = "📰✅" if ns >= 2 else "📰⚠️" if ns <= -2 else "📰"
@@ -1868,14 +2058,15 @@ def run_agent():
             f"Extension: {pick['Extension']}\n"
             f"{news_block}\n"
             f"{conf_block}\n"
-            f"Entry   : ₹{pick['Entry']}\n"
+            f"Entry   : ₹{pick['Entry']} (signal close ₹{pick['SignalClose']})\n"
             f"Stop    : ₹{pick['Stop']} (-{pick['StopPct']}%)\n"
-            f"Target  : ₹{pick['Target']} (+{pick['TargetPct']}%)\n"
+            f"Partial : ₹{pick['Target']} (+{pick['TargetPct']}%, {PARTIAL_R}R) — "
+            f"sell {int(PARTIAL_FRACTION*100)}%, stop → entry\n"
+            f"Trail   : rest at highest high − {TRAIL_ATR_MULT}×ATR "
+            f"(ATR ₹{pick['ATR']}) | exit by day {MAX_HOLD_DAYS}\n"
             f"Qty     : {pick['Qty']} shares\n"
             f"Invested: ₹{int(pick['Invested']):,} ({pick['AcctPct']}%)\n"
-            f"Risk    : ₹{int(pick['Risk₹']):,}\n"
-            f"Reward  : ₹{int(pick['Reward₹']):,}\n"
-            f"RR      : 1:{rr}"
+            f"Risk    : ₹{int(pick['Risk₹']):,}"
             f"{bear_size_warn}"
             f"{caution}"
             f"{news_warn}"
@@ -1896,7 +2087,6 @@ def run_agent():
     # --- Momentum-only alerts ---
     for pick in momentum_only[:3]:
         sym = pick['Symbol']
-        rr  = round(pick['Reward₹'] / pick['Risk₹'], 1) if pick['Risk₹'] > 0 else 0
         ns, nl, headlines = sentiment_map.get(sym, (0, "N/A", []))
         news_emoji = "📰✅" if ns >= 2 else "📰⚠️" if ns <= -2 else "📰"
         news_block = f"{news_emoji} News: {nl}"
@@ -1910,16 +2100,15 @@ def run_agent():
             f"⚠️ Below quality threshold — HIGHER RISK / SMALLER SIZE\n"
             f"{'='*34}\n"
             f"Setup    : {pick['Setup']}\n"
-            f"Score    : {pick['Score']} (quality bar: {SCORE_THRESHOLD})\n"
+            f"Score    : {pick['Score']} (quality bar: {active_threshold})\n"
             f"RVOL     : {pick['RVOL']}x | RSI: {pick['RSI']} | Move: {pick['Move3d']}\n"
             f"Extension: {pick['Extension']}\n"
             f"{news_block}\n"
             f"Entry   : ₹{pick['Entry']}\n"
             f"Stop    : ₹{pick['Stop']} (-{pick['StopPct']}%)\n"
-            f"Target  : ₹{pick['Target']} (+{pick['TargetPct']}%)\n"
+            f"Partial : ₹{pick['Target']} (+{pick['TargetPct']}%, {PARTIAL_R}R), then trail\n"
             f"Qty     : {pick['Qty']} shares (consider ½)\n"
-            f"Risk    : ₹{int(pick['Risk₹']):,}\n"
-            f"RR      : 1:{rr}"
+            f"Risk    : ₹{int(pick['Risk₹']):,}"
             f"{news_warn}\n"
             f"{'='*34}"
         )

@@ -1,11 +1,18 @@
 """
 backtest_india.py — Walk-forward backtest for the India swing trading agent.
 
+Runs the same signals through four variants and prints them side by side:
+old vs new score bar, and the old fixed-3R exit vs the scale-out + trailing exit (exits.py).
+
 Usage:
-    python backtest_india.py                            # full default list, 2 years
+    python backtest_india.py                              # full default list, 2 years
     python backtest_india.py --symbols TCS INFY HDFCBANK  # specific symbols (no .NS needed)
-    python backtest_india.py --days 365                 # 1-year lookback
-    python backtest_india.py --threshold 18             # lower score threshold
+    python backtest_india.py --days 365                   # 1-year lookback
+    python backtest_india.py --partial-r 2 --trail-atr 3  # try other exit parameters
+
+Note: score_bar() is a simplified copy of the live scorer (no candle-quality, overextension
+or hot-sector terms), so its scores run a little lower than live ones. Treat the score-bar
+comparison as directional; the exit comparison uses the identical exits.py code as live.
 """
 
 import argparse
@@ -15,15 +22,20 @@ import ta
 import time
 from datetime import datetime, timedelta
 
+import exits
+
 # =========================================
 # CONFIG
 # =========================================
 
-SCORE_THRESHOLD  = 20
-RR_RATIO         = 3.0
-MAX_ATR_STOP     = 2.0
-MAX_HOLD_DAYS    = 20
-MIN_BARS         = 250
+# Keep in step with india_swing_agent.py
+SCORE_THRESHOLD     = 28
+SETUP_THRESHOLD_ADJ = {"EMA20 Pullback": 2, "Trend Continuation": 2}
+MAX_ATR_STOP        = 2.0
+MAX_HOLD_BARS       = 21     # ~30 calendar days, the live MAX_HOLD_DAYS
+MIN_BARS            = 250
+PARTIAL_R           = exits.PARTIAL_R
+TRAIL_ATR_MULT      = exits.TRAIL_ATR_MULT
 
 # =========================================
 # INDICATOR COMPUTATION
@@ -218,7 +230,15 @@ def score_bar(df, idx, nifty_slice):
 # TRADE SIMULATION
 # =========================================
 
-def simulate_trade(df, signal_idx):
+# Score-bar variants compared by the backtest
+OLD_BAR = {"name": "old bar (20, breakouts -4)", "threshold": 20,
+           "adj": {"Volume Breakout": -4, "ATH Breakout": -4, "Squeeze Breakout": -4}}
+NEW_BAR = {"name": "new bar (28, pullback/trend +2)", "threshold": SCORE_THRESHOLD,
+           "adj": SETUP_THRESHOLD_ADJ}
+
+
+def simulate_trade(df, signal_idx, rule):
+    """Enter at the next bar's open, stop = max(5-bar low, 2xATR), exit per `rule` (exits.py)."""
     entry_idx = signal_idx + 1
     if entry_idx >= len(df):
         return None
@@ -232,43 +252,26 @@ def simulate_trade(df, signal_idx):
     atr_stop     = entry - (MAX_ATR_STOP * atr)
     stop         = max(five_bar_low, atr_stop)
     risk         = entry - stop
-
     if risk <= 0 or risk > entry * 0.10:
         return None
 
-    target = entry + (risk * RR_RATIO)
-
-    outcome    = "TIMEOUT"
-    exit_price = float(df['Close'].iloc[min(entry_idx + MAX_HOLD_DAYS - 1, len(df)-1)])
-    exit_bar   = MAX_HOLD_DAYS
-
-    for i in range(1, MAX_HOLD_DAYS + 1):
-        bar_idx = entry_idx + i
-        if bar_idx >= len(df):
-            break
-        hi = float(df['High'].iloc[bar_idx])
-        lo = float(df['Low'].iloc[bar_idx])
-        if lo <= stop:
-            outcome    = "STOPPED"
-            exit_price = stop
-            exit_bar   = i
-            break
-        if hi >= target:
-            outcome    = "TARGET"
-            exit_price = target
-            exit_bar   = i
-            break
-
-    r_multiple = (exit_price - entry) / risk if risk > 0 else 0
-
+    # The entry bar itself can stop the trade out, so walk from it
+    res = exits.simulate_exit(df.iloc[entry_idx:], entry, stop, rule=rule, max_bars=MAX_HOLD_BARS,
+                              partial_r=PARTIAL_R, trail_atr_mult=TRAIL_ATR_MULT)
+    if res is None:
+        return None
+    if res['status'] == 'OPEN':          # ran out of data before the time stop
+        return None
+    exit_idx = df.index.get_loc(res['exit_date'])
     return {
         "entry":      round(entry, 2),
         "stop":       round(stop, 2),
-        "target":     round(target, 2),
-        "exit_price": round(exit_price, 2),
-        "outcome":    outcome,
-        "r_multiple": round(r_multiple, 2),
-        "hold_bars":  exit_bar,
+        "exit_price": round(res['exit_price'], 2),
+        "outcome":    res['status'],
+        "partial":    res['partial_date'] is not None,
+        "r_multiple": round(res['r_multiple'], 2),
+        "hold_bars":  exit_idx - entry_idx + 1,
+        "exit_idx":   exit_idx,
         "risk_pct":   round(risk / entry * 100, 2),
     }
 
@@ -276,112 +279,120 @@ def simulate_trade(df, signal_idx):
 # BACKTEST ONE SYMBOL
 # =========================================
 
-def backtest_symbol(symbol, nifty_df, lookback_days=730, threshold=SCORE_THRESHOLD):
+def load_symbol(symbol, lookback_days):
     sym_ns = symbol if symbol.endswith('.NS') else f"{symbol}.NS"
-    start  = (datetime.now() - timedelta(days=lookback_days + 100)).strftime('%Y-%m-%d')
+    start  = (datetime.now() - timedelta(days=lookback_days + 400)).strftime('%Y-%m-%d')
+    df = yf.download(sym_ns, start=start, interval='1d', progress=False)
+    if df is None or df.empty:
+        return None
+    df = df.dropna()
+    df.columns = df.columns.get_level_values(0)
+    if len(df) < MIN_BARS:
+        return None
+    return compute_indicators(df)
+
+
+def _naive_dates(index):
+    """Daily index as tz-naive midnight dates, so stock and NIFTY bars line up by date."""
+    idx = pd.DatetimeIndex(index)
+    if idx.tz is not None:
+        idx = idx.tz_localize(None)
+    return idx.normalize()
+
+
+def backtest_symbol(symbol, nifty_df, lookback_days, variants):
+    """
+    Score every bar once, then for each (score bar, exit rule) variant take signals that
+    clear the bar, one trade at a time per symbol (the next signal must come after the
+    previous trade's exit). Returns {variant_name: [trades]}.
+    """
     try:
-        df = yf.download(sym_ns, start=start, interval='1d', progress=False)
-        if df is None or df.empty:
-            return []
-        df = df.dropna()
-        df.columns = df.columns.get_level_values(0)
-        if len(df) < MIN_BARS:
-            return []
-        df = compute_indicators(df)
+        df = load_symbol(symbol, lookback_days)
     except Exception as e:
         print(f"  ⚠️ {symbol}: {e}")
-        return []
+        return {}
+    if df is None:
+        return {}
 
-    cutoff    = datetime.now() - timedelta(days=lookback_days)
-    start_idx = 0
-    for i, idx_val in enumerate(df.index):
-        dt = pd.Timestamp(idx_val).to_pydatetime().replace(tzinfo=None)
-        if dt >= cutoff:
-            start_idx = i
-            break
+    # Date-only cutoff: pandas 3 won't compare a microsecond timestamp with a coarser index
+    cutoff    = pd.Timestamp((datetime.now() - timedelta(days=lookback_days)).date())
+    idx_naive = _naive_dates(df.index)
+    start_idx = int(idx_naive.searchsorted(cutoff))
+    nifty_idx = _naive_dates(nifty_df.index)
 
-    trades         = []
-    i              = start_idx
-    last_entry_idx = -MAX_HOLD_DAYS
+    scores = {}
+    for i in range(max(start_idx, MIN_BARS), len(df) - 1):
+        n_end = int(nifty_idx.searchsorted(idx_naive[i], side='right'))
+        score, setup = score_bar(df, i, nifty_df.iloc[:n_end])
+        if score is not None:
+            scores[i] = (score, setup)
 
-    while i < len(df) - MAX_HOLD_DAYS:
-        nifty_slice = nifty_df.iloc[:min(i + 1, len(nifty_df))]
-        score, setup = score_bar(df, i, nifty_slice)
-
-        if score is not None and score >= threshold and (i - last_entry_idx) >= MAX_HOLD_DAYS:
-            result = simulate_trade(df, i)
-            if result:
-                date_str = pd.Timestamp(df.index[i]).strftime('%Y-%m-%d')
-                result.update({
-                    "symbol": symbol.replace('.NS', ''),
-                    "date":   date_str,
-                    "score":  score,
-                    "setup":  setup,
-                })
-                trades.append(result)
-                last_entry_idx = i + 1
-                i += MAX_HOLD_DAYS
-        i += 1
-
-    return trades
+    out = {}
+    for bar, rule in variants:
+        name   = f"{bar['name']} + {rule}"
+        trades = []
+        next_ok = 0
+        for i in sorted(scores):
+            if i < next_ok:
+                continue
+            score, setup = scores[i]
+            if score < bar['threshold'] + bar['adj'].get(setup, 0):
+                continue
+            res = simulate_trade(df, i, rule)
+            if res is None:
+                continue
+            res.update({"symbol": symbol.replace('.NS', ''),
+                        "date": idx_naive[i].strftime('%Y-%m-%d'),
+                        "score": score, "setup": setup, "variant": name})
+            trades.append(res)
+            next_ok = res['exit_idx'] + 1
+        out[name] = trades
+    return out
 
 # =========================================
 # AGGREGATE STATS
 # =========================================
 
+def summarize(df):
+    if df.empty:
+        return None
+    r      = df['r_multiple']
+    gains  = r[r > 0].sum()
+    losses = -r[r < 0].sum()
+    return {
+        "trades":   len(df),
+        "win%":     round((r > 0).mean() * 100, 0),
+        "avg R":    round(r.mean(), 2),
+        "total R":  round(r.sum(), 1),
+        "PF":       round(gains / losses, 2) if losses > 0 else float('inf'),
+        "stopped%": round((df['outcome'] == 'STOPPED').mean() * 100, 0),
+        "hold":     round(df['hold_bars'].mean(), 1),
+    }
+
+
 def print_stats(all_trades):
     if not all_trades:
         print("No trades found.")
         return
-
     df = pd.DataFrame(all_trades)
 
-    total    = len(df)
-    wins     = df[df['outcome'] == 'TARGET']
-    losses   = df[df['outcome'] == 'STOPPED']
-    timeouts = df[df['outcome'] == 'TIMEOUT']
-    win_rate = len(wins) / total * 100
+    print(f"\n{'='*78}")
+    print("INDIA BACKTEST: score bar x exit rule (same signals, R = profit / initial risk)")
+    print(f"{'='*78}")
+    rows = {v: summarize(g) for v, g in df.groupby('variant', sort=False)}
+    print(pd.DataFrame(rows).T.to_string())
 
-    avg_r_win  = wins['r_multiple'].mean()  if len(wins)   else 0
-    avg_r_loss = losses['r_multiple'].mean() if len(losses) else 0
-    avg_r_all  = df['r_multiple'].mean()
-
-    gross_win  = wins['r_multiple'].sum()        if len(wins)   else 0
-    gross_loss = abs(losses['r_multiple'].sum()) if len(losses) else 0
-    pf         = gross_win / gross_loss if gross_loss > 0 else float('inf')
-
-    avg_hold = df['hold_bars'].mean()
-
-    print(f"\n{'='*55}")
-    print(f"INDIA BACKTEST RESULTS — {total} trades")
-    print(f"{'='*55}")
-    print(f"Win Rate      : {win_rate:.1f}%  ({len(wins)} wins / {len(losses)} stops / {len(timeouts)} timeouts)")
-    print(f"Avg R (all)   : {avg_r_all:+.2f}R")
-    print(f"Avg R (wins)  : {avg_r_win:+.2f}R")
-    print(f"Avg R (losses): {avg_r_loss:+.2f}R")
-    print(f"Profit Factor : {pf:.2f}")
-    print(f"Avg Hold      : {avg_hold:.1f} bars")
-
-    print(f"\n--- By Setup Type ---")
-    for setup, grp in df.groupby('setup'):
-        wr = len(grp[grp['outcome']=='TARGET']) / len(grp) * 100
-        ar = grp['r_multiple'].mean()
-        print(f"  {setup:22} {len(grp):3} trades | WR:{wr:.0f}% | AvgR:{ar:+.2f}")
-
-    print(f"\n--- By Score Bucket ---")
-    df['score_bucket'] = pd.cut(df['score'], bins=[0,22,25,28,99], labels=['20-22','23-25','26-28','29+'])
-    for bucket, grp in df.groupby('score_bucket', observed=True):
-        wr = len(grp[grp['outcome']=='TARGET']) / len(grp) * 100 if len(grp) else 0
-        ar = grp['r_multiple'].mean() if len(grp) else 0
-        print(f"  Score {bucket}: {len(grp):3} trades | WR:{wr:.0f}% | AvgR:{ar:+.2f}")
-
-    print(f"\n--- Top 10 Best Trades ---")
-    top = df.nlargest(10, 'r_multiple')[['symbol','date','setup','score','r_multiple','outcome','hold_bars']]
-    print(top.to_string(index=False))
-
-    print(f"\n--- Top 10 Worst Trades ---")
-    worst = df.nsmallest(10, 'r_multiple')[['symbol','date','setup','score','r_multiple','outcome','hold_bars']]
-    print(worst.to_string(index=False))
+    for v, g in df.groupby('variant', sort=False):
+        print(f"\n--- {v}: by setup ---")
+        for setup, gs in g.groupby('setup'):
+            s = summarize(gs)
+            print(f"  {setup:20} {s['trades']:4} trades | win {s['win%']:3.0f}% | avg {s['avg R']:+.2f}R")
+        print(f"--- {v}: by score ---")
+        g = g.copy()
+        g['bucket'] = pd.cut(g['score'], bins=[0, 24, 27, 30, 99], labels=['<=24', '25-27', '28-30', '31+'])
+        for b, gs in g.groupby('bucket', observed=True):
+            s = summarize(gs)
+            print(f"  score {b:6} {s['trades']:4} trades | win {s['win%']:3.0f}% | avg {s['avg R']:+.2f}R")
 
     out_file = f"backtest_india_results_{datetime.now().strftime('%Y%m%d_%H%M')}.csv"
     df.to_csv(out_file, index=False)
@@ -395,16 +406,16 @@ DEFAULT_SYMBOLS = [
     "HDFCBANK","ICICIBANK","AXISBANK","SBIN","KOTAKBANK",
     "TCS","INFY","HCLTECH","WIPRO","PERSISTENT","COFORGE",
     "SUNPHARMA","DRREDDY","CIPLA","DIVISLAB","MANKIND",
-    "TATAMOTORS","M&M","EICHERMOT","TVSMOTOR","BAJAJ-AUTO",
+    "TMPV","M&M","EICHERMOT","TVSMOTOR","BAJAJ-AUTO",
     "ADANIGREEN","TATAPOWER","NTPC","SUZLON","WAAREEENER",
-    "TITAN","DMART","TRENT","ZOMATO",
+    "TITAN","DMART","TRENT","ETERNAL",
     "BAJFINANCE","CHOLAFIN","MUTHOOTFIN",
     "DIXON","POLYCAB","HAVELLS","KAYNES",
     "HAL","BEL","IRFC","RVNL",
     "PIDILITIND","DEEPAKNTR","TATACHEM",
     "TATASTEEL","HINDALCO","JSWSTEEL",
     "BSE","CDSL","ANGELONE",
-    "DLF","GODREJPROP","TRENT",
+    "DLF","GODREJPROP",
 ]
 
 if __name__ == "__main__":
@@ -413,20 +424,25 @@ if __name__ == "__main__":
                         help='Symbols to backtest — no .NS needed (default: built-in list of ~50)')
     parser.add_argument('--days', type=int, default=730,
                         help='Lookback in calendar days (default: 730)')
-    parser.add_argument('--threshold', type=int, default=SCORE_THRESHOLD,
-                        help=f'Min score threshold (default: {SCORE_THRESHOLD})')
+    parser.add_argument('--partial-r', type=float, default=exits.PARTIAL_R,
+                        help=f'scale_trail: partial-profit level in R (default: {exits.PARTIAL_R})')
+    parser.add_argument('--trail-atr', type=float, default=exits.TRAIL_ATR_MULT,
+                        help=f'scale_trail: chandelier distance in ATR (default: {exits.TRAIL_ATR_MULT})')
     args = parser.parse_args()
 
-    symbols   = list(dict.fromkeys(args.symbols or DEFAULT_SYMBOLS))
-    lookback  = args.days
-    threshold = args.threshold
+    PARTIAL_R      = args.partial_r      # module globals read by simulate_trade
+    TRAIL_ATR_MULT = args.trail_atr
 
-    print(f"🔬 India Backtest: {len(symbols)} symbols | {lookback}d lookback | score>={threshold}")
+    symbols  = list(dict.fromkeys(args.symbols or DEFAULT_SYMBOLS))
+    lookback = args.days
+    variants = [(OLD_BAR, "3R"), (OLD_BAR, "scale_trail"), (NEW_BAR, "3R"), (NEW_BAR, "scale_trail")]
+
+    print(f"🔬 India Backtest: {len(symbols)} symbols | {lookback}d lookback | "
+          f"partial {args.partial_r}R, trail {args.trail_atr}xATR, hold {MAX_HOLD_BARS} bars")
     print(f"Started at {datetime.now().strftime('%H:%M:%S')}\n")
 
-    # Download Nifty once
     print("Downloading NIFTY reference data...")
-    nifty_start = (datetime.now() - timedelta(days=lookback + 300)).strftime('%Y-%m-%d')
+    nifty_start = (datetime.now() - timedelta(days=lookback + 700)).strftime('%Y-%m-%d')
     nifty_df    = yf.download("^NSEI", start=nifty_start, interval='1d', progress=False)
     nifty_df    = nifty_df.dropna()
     nifty_df.columns = nifty_df.columns.get_level_values(0)
@@ -434,9 +450,11 @@ if __name__ == "__main__":
     all_trades = []
     for i, sym in enumerate(symbols, 1):
         print(f"[{i}/{len(symbols)}] {sym}", end='', flush=True)
-        trades = backtest_symbol(sym, nifty_df, lookback_days=lookback, threshold=threshold)
-        print(f" → {len(trades)} trades")
-        all_trades.extend(trades)
+        per_variant = backtest_symbol(sym, nifty_df, lookback, variants)
+        counts = ", ".join(str(len(t)) for t in per_variant.values()) or "no data"
+        print(f" → {counts}")
+        for t in per_variant.values():
+            all_trades.extend(t)
         time.sleep(0.5)
 
     print_stats(all_trades)
