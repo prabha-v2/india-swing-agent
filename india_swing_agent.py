@@ -517,6 +517,34 @@ def get_news_sentiment(symbol):
 # 15-MIN CONFIRMATION (NSE intraday)
 # =========================================
 
+def completed_15m_bars(df):
+    """Drop the last 15-min bar if it is still forming (its volume is only partial)."""
+    last = pd.Timestamp(df.index[-1])
+    now  = pd.Timestamp.now(tz=last.tz) if last.tzinfo else pd.Timestamp.now(tz=IST).tz_localize(None)
+    return df.iloc[:-1] if last + pd.Timedelta(minutes=15) > now else df
+
+
+def time_of_day_volume_ratio(df, n_bars=3):
+    """
+    Volume of the last n completed 15-min bars against the same clock times on earlier
+    days. Intraday volume is U-shaped (heavy at the open and close, light at midday), so
+    comparing late-morning bars with the last 20 bars, which include the opening rush,
+    made almost every stock look "thin" around 11:30. Returns None when there are fewer
+    than 2 earlier days to compare with.
+    """
+    recent = df.iloc[-n_bars:]
+    days   = df.index.normalize()
+    today  = days[-1]
+    cur, ref = 0.0, 0.0
+    for ts, vol in recent['Volume'].items():
+        same_slot = df[(df.index.time == ts.time()) & (days < today)]['Volume']
+        if len(same_slot) < 2:
+            return None
+        cur += float(vol)
+        ref += float(same_slot.mean())
+    return cur / ref if ref > 0 else None
+
+
 def passes_15min_check(symbol, signal_close):
     """15-min confirmation. Drift is measured from the signal (last completed) close."""
     daily_entry = signal_close
@@ -529,8 +557,9 @@ def passes_15min_check(symbol, signal_close):
         if len(df) < 30:
             return True, "Insufficient bars"
 
-        current_price = float(df['Close'].iloc[-1])
+        current_price = float(df['Close'].iloc[-1])   # live price, from the forming bar
         drift = (current_price - daily_entry) / daily_entry
+        df = completed_15m_bars(df)                    # indicators on finished bars only
 
         if drift > 0.03:
             return False, f"Price ran +{drift:.1%} above entry — chasing risk"
@@ -545,14 +574,16 @@ def passes_15min_check(symbol, signal_close):
         rsi_v = float(rsi.iloc[-1])
         rsi_ok = 45 < rsi_v < 78
 
-        avg_vol = float(df['Volume'].iloc[-20:].mean())
-        cur_vol = float(df['Volume'].iloc[-3:].mean())
-        vol_ok  = cur_vol >= avg_vol * 0.8
+        vol_ratio = time_of_day_volume_ratio(df)
+        if vol_ratio is None:   # not enough history: fall back to the last 20 bars
+            avg_vol   = float(df['Volume'].iloc[-20:].mean())
+            vol_ratio = float(df['Volume'].iloc[-3:].mean()) / avg_vol if avg_vol > 0 else 1.0
+        vol_ok = vol_ratio >= 0.8
 
         fails = []
         if not macd_ok: fails.append("15m MACD bearish")
         if not rsi_ok:  fails.append(f"15m RSI={rsi_v:.0f}")
-        if not vol_ok:  fails.append(f"15m vol thin ({cur_vol/avg_vol:.0%} avg)")
+        if not vol_ok:  fails.append(f"15m vol thin ({vol_ratio:.0%} of usual for this time)")
 
         if len(fails) >= 2:
             return False, " | ".join(fails)
@@ -2049,7 +2080,7 @@ def run_agent():
                           f"{', high VIX' if vix > VIX_ELEVATED else ''}) — buy the quantity shown"
                           if size_mult < 1 else "")
         news_warn = "\n⚠️ NEGATIVE NEWS — review before entering" if ns <= -2 else ""
-        ext_warn  = f"\n⚠️ {pick['Extension']}" if pick['Extension'].startswith("⚠️") else ""
+        ext_warn  = f"\n{pick['Extension']}" if pick['Extension'].startswith("⚠️") else ""   # already has its ⚠️
         caution   = f"\n⚠️ Claude caution: {skip_map[sym]}" if sym in skip_map else ""
 
         msg = (
