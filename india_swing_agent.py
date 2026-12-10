@@ -17,11 +17,13 @@ from exits import EXIT_RULE, PARTIAL_R, PARTIAL_FRACTION, TRAIL_ATR_MULT, MAX_HO
 # SETTINGS
 # =========================================
 
-ACCOUNT_SIZE     = 500000        # ₹5 lakh — change to your actual capital
-RISK_PER_TRADE   = 0.01          # 1% risk per trade
+ACCOUNT_SIZE     = 3_000_000     # ₹30 lakh swing-trading capital — change when it changes
+RISK_PER_TRADE   = 0.005         # 0.5% = ₹15,000 lost if the stop is hit (full size, bull market)
 MAX_ATR_STOP     = 2.0           # Max 2x ATR stop loss
 MAX_STOP_PCT     = 0.10          # Max 10% stop from entry
-MAX_POSITION     = 2000          # Max shares per trade
+# Never more than this share of capital in one stock (₹3L), however tight the stop:
+# a tight stop on its own would otherwise size a position at many lakhs.
+MAX_POSITION_PCT = 0.10
 # Trade log (Sep-Dec 2026, 120 closed signals): score <28 averaged -0.21R, 28-30 +0.05R,
 # 31+ +0.98R. Every logged signal scored 25+, so the old bar of 20 never filtered anything.
 SCORE_THRESHOLD  = 28
@@ -1152,8 +1154,10 @@ def check_stock(symbol, nifty_df, hot_sectors, threshold=SCORE_THRESHOLD, risk_p
         if risk <= 0 or risk > entry * MAX_STOP_PCT:
             return None
 
+        # Size so a stop-out loses risk_amt, capped at MAX_POSITION_PCT of capital
         risk_amt = ACCOUNT_SIZE * risk_pct
-        qty      = min(int(risk_amt / risk), MAX_POSITION)
+        max_qty  = int(ACCOUNT_SIZE * MAX_POSITION_PCT / entry)
+        qty      = min(int(risk_amt / risk), max_qty)
         if qty <= 0:
             return None
 
@@ -2038,7 +2042,12 @@ def run_agent():
         else:
             claude_block = ""
 
-        bear_size_warn = "\n⚠️ BEAR MARKET — use ¼ normal size" if regime == 'bear' else ""
+        # The quantity above already includes the regime/VIX size cut — say so, so it
+        # isn't reduced a second time by hand
+        size_mult      = effective_risk / RISK_PER_TRADE
+        bear_size_warn = (f"\nℹ️ Size already cut to ×{size_mult:g} ({regime} market"
+                          f"{', high VIX' if vix > VIX_ELEVATED else ''}) — buy the quantity shown"
+                          if size_mult < 1 else "")
         news_warn = "\n⚠️ NEGATIVE NEWS — review before entering" if ns <= -2 else ""
         ext_warn  = f"\n⚠️ {pick['Extension']}" if pick['Extension'].startswith("⚠️") else ""
         caution   = f"\n⚠️ Claude caution: {skip_map[sym]}" if sym in skip_map else ""
@@ -2064,9 +2073,8 @@ def run_agent():
             f"sell {int(PARTIAL_FRACTION*100)}%, stop → entry\n"
             f"Trail   : rest at highest high − {TRAIL_ATR_MULT}×ATR "
             f"(ATR ₹{pick['ATR']}) | exit by day {MAX_HOLD_DAYS}\n"
-            f"Qty     : {pick['Qty']} shares\n"
-            f"Invested: ₹{int(pick['Invested']):,} ({pick['AcctPct']}%)\n"
-            f"Risk    : ₹{int(pick['Risk₹']):,}"
+            f"👉 BUY  : {pick['Qty']} shares ≈ ₹{int(pick['Invested']):,} ({pick['AcctPct']}% of capital)\n"
+            f"Max loss: ₹{int(pick['Risk₹']):,} if the stop is hit"
             f"{bear_size_warn}"
             f"{caution}"
             f"{news_warn}"
