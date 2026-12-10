@@ -177,3 +177,5 @@ date,symbol,theme,setup,score,entry,stop,target,qty,invested,risk_inr,reward_inr
 2026-12-09,360ONE,CAP MKT,ATH Breakout,31,1275.6,1209.94,1472.59,76,96946,4990,14971,3.0,Positive,Yes,,,,,
 2026-12-09,ANGELONE,CAP MKT,ATH Breakout,31,399.55,375.25,472.45,205,81908,4981,14944,3.0,Positive,Yes,,,,,
 2026-12-09,CUPID,FMCG,ATH Breakout,29,468.25,433.41,572.78,143,66960,4983,14948,3.0,Neutral,Yes,,,,,
+2026-12-10,GRASIM,CEMENT,EMA20 Pullback,30,3208.6,3050.86,3681.83,31,99467,4890,14670,3.0,Positive,Yes,,,,,
+2026-12-10,ELECON,INFRA,Squeeze Breakout,27,464.85,435.36,553.33,169,78560,4984,14953,3.0,Positive,Yes,,,,,
