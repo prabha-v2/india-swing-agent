@@ -185,3 +185,4 @@ date,symbol,theme,setup,score,entry,stop,target,qty,invested,risk_inr,reward_inr
 2026-12-11,TECHM,IT,ATH Breakout,32,949.5,886.5,1044.0,238,225981,14994,22491,1.5,Neutral,No,,,,,,scale_trail,,886.5,
 2026-12-11,ENGINERSIN,INFRA,EMA20 Pullback,32,310.35,295.25,333.0,966,299798,14587,21880,1.5,Positive,No,,,,,,scale_trail,,295.25,
 2026-12-11,TRIDENT,OTHER,Volume Breakout,30,27.11,25.16,30.03,7697,208666,14998,22497,1.5,Neutral,Yes,,,,,,scale_trail,,25.16,
+2026-12-11,CENTRALBK,BANK,Volume Breakout,29,35.19,32.74,38.86,6122,215433,14999,22498,1.5,Positive,No,,,,,,scale_trail,,32.74,
