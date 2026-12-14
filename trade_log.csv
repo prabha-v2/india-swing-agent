@@ -193,3 +193,4 @@ date,symbol,theme,setup,score,entry,stop,target,qty,invested,risk_inr,reward_inr
 2026-12-14,INDIGO,LOGISTICS,Squeeze Breakout,33,5770.5,5512.56,6157.41,51,294296,13155,19733,1.5,Slightly Negative,Yes,,,,,,scale_trail,,5512.56,
 2026-12-14,MARICO,FMCG,Squeeze Breakout,33,946.55,923.2,981.57,316,299110,7379,11068,1.5,Neutral,Yes,,,,,,scale_trail,,923.2,
 2026-12-14,PIDILITIND,CHEM,Squeeze Breakout,30,1640.2,1563.31,1755.53,182,298516,13993,20990,1.5,Slightly Positive,Yes,,,,,,scale_trail,,1563.31,
+2026-12-14,CYIENT,IT,ATH Breakout,28,1477.0,1372.43,1633.86,143,211211,14954,22431,1.5,Positive,Yes,,,,,,scale_trail,,1372.43,
