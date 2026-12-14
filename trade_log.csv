@@ -192,3 +192,4 @@ date,symbol,theme,setup,score,entry,stop,target,qty,invested,risk_inr,reward_inr
 2026-12-14,DLF,REALTY,EMA20 Pullback,30,801.2,778.1,835.85,374,299649,8639,12959,1.5,Positive,Yes,,,,,,scale_trail,,778.1,
 2026-12-14,INDIGO,LOGISTICS,Squeeze Breakout,33,5770.5,5512.56,6157.41,51,294296,13155,19733,1.5,Slightly Negative,Yes,,,,,,scale_trail,,5512.56,
 2026-12-14,MARICO,FMCG,Squeeze Breakout,33,946.55,923.2,981.57,316,299110,7379,11068,1.5,Neutral,Yes,,,,,,scale_trail,,923.2,
+2026-12-14,PIDILITIND,CHEM,Squeeze Breakout,30,1640.2,1563.31,1755.53,182,298516,13993,20990,1.5,Slightly Positive,Yes,,,,,,scale_trail,,1563.31,
