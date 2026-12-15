@@ -198,3 +198,4 @@ date,symbol,theme,setup,score,entry,stop,target,qty,invested,risk_inr,reward_inr
 2026-12-15,M&M,EV,EMA20 Pullback,30,3498.1,3348.0,3723.25,85,297339,12759,19138,1.5,Positive,Yes,,,,,,scale_trail,,3348.0,
 2026-12-15,SUNPHARMA,PHARMA,Volume Breakout,33,1985.9,1905.0,2107.25,151,299871,12216,18324,1.5,Neutral,Yes,,,,,,scale_trail,,1905.0,
 2026-12-15,MANKIND,PHARMA,Squeeze Breakout,33,2805.9,2728.1,2922.6,106,297425,8247,12370,1.5,Positive,Yes,,,,,,scale_trail,,2728.1,
+2026-12-15,PETRONET,OTHER,EMA20 Pullback,31,337.8,330.05,349.42,888,299966,6882,10323,1.5,Positive,Yes,,,,,,scale_trail,,330.05,
