@@ -176,7 +176,7 @@ date,symbol,theme,setup,score,entry,stop,target,qty,invested,risk_inr,reward_inr
 2026-12-08,ASAHIINDIA,AUTO,ATH Breakout,29,1224.8,1156.94,1428.37,73,89410,4954,14861,3.0,Neutral,Yes,,,,,,3R,,,
 2026-12-09,360ONE,CAP MKT,ATH Breakout,31,1275.6,1209.94,1472.59,76,96946,4990,14971,3.0,Positive,Yes,,,,,,3R,,,
 2026-12-09,ANGELONE,CAP MKT,ATH Breakout,31,399.55,375.25,472.45,205,81908,4981,14944,3.0,Positive,Yes,,,,,,3R,,,
-2026-12-09,CUPID,FMCG,ATH Breakout,29,468.25,433.41,572.78,143,66960,4983,14948,3.0,Neutral,Yes,,,,,,3R,,,
+2026-12-09,CUPID,FMCG,ATH Breakout,29,468.25,433.41,572.78,143,66960,4983,14948,3.0,Neutral,Yes,STOPPED,2026-12-14,433.41,-4982.12,-7.44,3R,,,-1.0
 2026-12-10,GRASIM,CEMENT,EMA20 Pullback,30,3208.6,3050.86,3681.83,31,99467,4890,14670,3.0,Positive,Yes,,,,,,3R,,,
 2026-12-10,ELECON,INFRA,Squeeze Breakout,27,464.85,435.36,553.33,169,78560,4984,14953,3.0,Positive,Yes,STOPPED,2026-12-11,435.36,-4983.81,-6.34,3R,,,-1.0
 2026-12-10,MAHABANK,BANK,Volume Breakout,34,106.82,99.24,118.19,659,70394,4995,7493,1.5,Positive,Yes,,,,,,scale_trail,,99.24,
@@ -194,3 +194,7 @@ date,symbol,theme,setup,score,entry,stop,target,qty,invested,risk_inr,reward_inr
 2026-12-14,MARICO,FMCG,Squeeze Breakout,33,946.55,923.2,981.57,316,299110,7379,11068,1.5,Neutral,Yes,,,,,,scale_trail,,923.2,
 2026-12-14,PIDILITIND,CHEM,Squeeze Breakout,30,1640.2,1563.31,1755.53,182,298516,13993,20990,1.5,Slightly Positive,Yes,,,,,,scale_trail,,1563.31,
 2026-12-14,CYIENT,IT,ATH Breakout,28,1477.0,1372.43,1633.86,143,211211,14954,22431,1.5,Positive,Yes,,,,,,scale_trail,,1372.43,
+2026-12-15,KFINTECH,BANK,Squeeze Breakout,38,1005.35,956.0,1079.37,298,299594,14706,22059,1.5,Positive,No,,,,,,scale_trail,,956.0,
+2026-12-15,M&M,EV,EMA20 Pullback,30,3498.1,3348.0,3723.25,85,297339,12759,19138,1.5,Positive,Yes,,,,,,scale_trail,,3348.0,
+2026-12-15,SUNPHARMA,PHARMA,Volume Breakout,33,1985.9,1905.0,2107.25,151,299871,12216,18324,1.5,Neutral,Yes,,,,,,scale_trail,,1905.0,
+2026-12-15,MANKIND,PHARMA,Squeeze Breakout,33,2805.9,2728.1,2922.6,106,297425,8247,12370,1.5,Positive,Yes,,,,,,scale_trail,,2728.1,
