@@ -42,7 +42,15 @@ SETUP_THRESHOLD_ADJ = {
     "Volume Breakout":    2,
 }
 TOP_PICKS        = 6
-MAX_PER_SECTOR   = 2             # Max picks per theme
+MAX_PER_SECTOR   = 2             # Max picks per theme in one scan
+# Max open signals per theme that still carry risk (stop below entry). Trade log to 17-Dec-26:
+# a signal fired into a theme that already had 3+ such signals averaged -0.52R (60 closed,
+# 22% won) against +0.22R (87, 41%) with 0-2, and same-theme signals stop out together
+# (16-Dec: 5 bank stops in one day). Total exposure is a holdings question: positions.csv
+# drives MAX_PORTFOLIO_HEAT / MAX_SECTOR_HEAT; the open-signal count showed no such effect.
+MAX_OPEN_PER_THEME = 3
+# Themes that move together count as one for MAX_OPEN_PER_THEME
+THEME_GROUP      = {"PSU BANK": "BANK"}
 
 # Entry is the live price, scored on completed daily bars. Skip a signal whose live price
 # has already run this far above the signal close, or fallen this far below it.
@@ -742,15 +750,41 @@ def get_open_signal_symbols():
     exits. Re-alerting them as a fresh BUY at the live price (16-Dec: 5 of 7 India alerts)
     showed an entry, stop and size that nothing was tracking.
     """
+    return {r['symbol'] for r in _open_signal_rows()}
+
+
+def _open_signal_rows():
     if not Path(TRADE_LOG_FILE).exists():
-        return set()
+        return []
     try:
         rows, _ = _read_log_rows()
     except Exception as e:
         print(f"⚠️ Could not read trade log: {e}")
-        return set()
-    return {r['symbol'] for r in rows
-            if r.get('symbol') and not (r.get('outcome') or '').strip()}
+        return []
+    return [r for r in rows if r.get('symbol') and not (r.get('outcome') or '').strip()]
+
+
+def theme_group(theme):
+    return THEME_GROUP.get(theme, theme)
+
+
+def get_open_risk_by_theme():
+    """Open signals per theme group that still carry risk. A signal whose stop has been
+    trailed to entry or above can no longer lose, so it does not count."""
+    counts = {}
+    for r in _open_signal_rows():
+        try:
+            entry = float(r.get('entry') or 0)
+            stop  = float(r.get('trail_stop') or r.get('stop') or 0)
+        except ValueError:
+            continue
+        if entry > 0 and stop >= entry:
+            continue
+        g = theme_group((r.get('theme') or 'OTHER').strip())
+        if g == "OTHER":
+            continue   # unrelated stocks with no theme: nothing in common to limit
+        counts[g] = counts.get(g, 0) + 1
+    return counts
 
 
 def log_picks(picks, confirmed_map, sentiment_map):
@@ -1934,15 +1968,23 @@ def run_agent():
     skipped_corr   = 0
     open_signals   = get_open_signal_symbols()
     skipped_open   = 0
+    open_by_theme  = get_open_risk_by_theme()
+    full_themes    = sorted(g for g, n in open_by_theme.items() if n >= MAX_OPEN_PER_THEME)
+    skipped_full   = 0
 
     print(f"\nScanning {len(stocks)} stocks ({len(open_signals)} with an open signal are left out)...")
+    if full_themes:
+        print(f"Themes at {MAX_OPEN_PER_THEME}+ open signals with risk, left out: {', '.join(full_themes)}")
 
     for symbol in stocks:
         if symbol.replace(".NS", "") in open_signals:
             skipped_open += 1
             continue
-        time.sleep(0.8)
         theme = sector_map.get(symbol, "OTHER")
+        if open_by_theme.get(theme_group(theme), 0) >= MAX_OPEN_PER_THEME:
+            skipped_full += 1
+            continue
+        time.sleep(0.8)
 
         if not passes_fundamental_filter(symbol, theme):
             skipped_fund += 1
@@ -1971,7 +2013,13 @@ def run_agent():
                 print(f"  {symbol}: theme {th} full ({MAX_PER_SECTOR}) — skip")
                 skipped_corr += 1
                 continue
+            g = theme_group(th)
+            if open_by_theme.get(g, 0) >= MAX_OPEN_PER_THEME:
+                print(f"  {symbol}: theme {g} has {MAX_OPEN_PER_THEME} open signals with risk — skip")
+                skipped_full += 1
+                continue
             sector_counts[th] = sector_counts.get(th, 0) + 1
+            open_by_theme[g]  = open_by_theme.get(g, 0) + 1   # this scan's picks count too
 
             print(
                 f"  ✅ {result['Symbol']:15} [{result['Theme']:10}]"
@@ -1984,14 +2032,18 @@ def run_agent():
     print(f"\n{'='*55}")
     print(f"Scanned:{len(stocks)} Fund❌:{skipped_fund} Sector❌:{skipped_sec} "
           f"Earn❌:{skipped_earn} Port❌:{skipped_port} Corr❌:{skipped_corr} "
-          f"Open:{skipped_open} ✅:{len(picks)}")
+          f"Open:{skipped_open} ThemeFull:{skipped_full} ✅:{len(picks)}")
     print(f"{'='*55}")
+
+    full_note = (f"\nThemes full ({MAX_OPEN_PER_THEME} open with risk): {', '.join(full_themes)}"
+                 if full_themes else "")
 
     if not picks:
         send_telegram(
             f"🔍 India Scan — {now_ist.strftime('%d %b %Y %H:%M')} IST\n"
             f"NIFTY: {regime_label} | Breadth: {breadth_label} ({breadth}%)\n"
             f"No setups cleared the score bar ({active_threshold}+) — wait for next scan."
+            f"{full_note}"
         )
         return
 
@@ -2090,7 +2142,7 @@ def run_agent():
         f"Breadth: {breadth_label} ({breadth}%)\n"
         f"Hot    : {hot_str}\n"
         f"Portfolio: {pos_str} | Heat: {total_heat:.0%}\n"
-        f"Open signals: {len(open_signals)} (not re-sent)\n"
+        f"Open signals: {len(open_signals)} (not re-sent){full_note}\n"
         f"Quality: {len(regular_picks)} new setups | Momentum: {len(momentum_only)} alerts"
         f"{bear_warn}"
         f"{claude_summary}"
