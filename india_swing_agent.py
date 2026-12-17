@@ -20,6 +20,11 @@ from exits import EXIT_RULE, PARTIAL_R, PARTIAL_FRACTION, TRAIL_ATR_MULT, MAX_HO
 ACCOUNT_SIZE     = 3_000_000     # ₹30 lakh swing-trading capital — change when it changes
 RISK_PER_TRADE   = 0.005         # 0.5% = ₹15,000 lost if the stop is hit (full size, bull market)
 MAX_ATR_STOP     = 2.0           # Max 2x ATR stop loss
+# Min stop distance. The 5-day low alone put stops as close as 0.5x ATR when the live
+# price had slipped back toward it (MPHASIS 16-Dec: 0.47x), inside one day's normal range;
+# all 4 logged signals with a stop under 2.5% lost a full R. Backtest (52 stocks, 2y, old bar,
+# scale-out exit): total -63.2R -> -40.2R, PF 0.88 -> 0.92; no change at the current bar.
+MIN_ATR_STOP     = 1.0
 MAX_STOP_PCT     = 0.10          # Max 10% stop from entry
 # Never more than this share of capital in one stock (₹3L), however tight the stop:
 # a tight stop on its own would otherwise size a position at many lakhs.
@@ -32,6 +37,9 @@ SCORE_THRESHOLD  = 28
 SETUP_THRESHOLD_ADJ = {
     "EMA20 Pullback":     2,
     "Trend Continuation": 2,
+    # Of the signals that cleared the bar of 28 (to 16-Dec-26), Volume Breakout was the
+    # only setup still losing: -0.28R over 14 closed, against +0.40R for ATH Breakout.
+    "Volume Breakout":    2,
 }
 TOP_PICKS        = 6
 MAX_PER_SECTOR   = 2             # Max picks per theme
@@ -40,6 +48,11 @@ MAX_PER_SECTOR   = 2             # Max picks per theme
 # has already run this far above the signal close, or fallen this far below it.
 MAX_CHASE_PCT    = 0.03
 MAX_FADE_PCT     = 0.04
+# A breakout that has already given back this much of its signal close is failing, not a
+# better price (16-Dec: MOTILALOFS and KFINTECH were alerted 3.5% under the breakout bar).
+# Pullback setups keep MAX_FADE_PCT, since buying the dip is their point.
+MAX_FADE_PCT_BREAKOUT = 0.02
+BREAKOUT_SETUPS  = {"ATH Breakout", "Squeeze Breakout", "Volume Breakout"}
 NSE_CLOSE_IST    = (15, 30)      # a daily bar is complete after this time
 
 # Feature flags
@@ -721,6 +734,25 @@ def ensure_log_schema():
     print(f"📋 {TRADE_LOG_FILE}: upgraded to the current columns ({len(rows)} rows)")
 
 
+def get_open_signal_symbols():
+    """Symbols with a logged signal that has not closed yet.
+
+    The scan leaves these out: they were already alerted, the log tracks them at the
+    original entry and stop, and "Signal updates" reports their partials, trail moves and
+    exits. Re-alerting them as a fresh BUY at the live price (16-Dec: 5 of 7 India alerts)
+    showed an entry, stop and size that nothing was tracking.
+    """
+    if not Path(TRADE_LOG_FILE).exists():
+        return set()
+    try:
+        rows, _ = _read_log_rows()
+    except Exception as e:
+        print(f"⚠️ Could not read trade log: {e}")
+        return set()
+    return {r['symbol'] for r in rows
+            if r.get('symbol') and not (r.get('outcome') or '').strip()}
+
+
 def log_picks(picks, confirmed_map, sentiment_map):
     """Append picks to trade_log.csv.
 
@@ -1159,6 +1191,9 @@ def check_stock(symbol, nifty_df, hot_sectors, threshold=SCORE_THRESHOLD, risk_p
         # lower); the weakest setups in the trade log must clear a higher one.
         effective_threshold = threshold + SETUP_THRESHOLD_ADJ.get(setup, 0)
 
+        if setup in BREAKOUT_SETUPS and drift < -MAX_FADE_PCT_BREAKOUT:
+            return None   # the breakout is failing intraday
+
         # Momentum alert: strong volume breakout near 52w high, even below threshold
         is_momentum_alert = (
             rvol > 2.5 and
@@ -1179,7 +1214,8 @@ def check_stock(symbol, nifty_df, hot_sectors, threshold=SCORE_THRESHOLD, risk_p
         if live_bar is not None:
             five_bar_low = min(five_bar_low, float(live_bar['Low']))
         atr_stop     = entry - (MAX_ATR_STOP * atr)
-        stop         = max(five_bar_low, atr_stop)
+        # Below the 5-day low, but never more than MAX_ATR_STOP nor less than MIN_ATR_STOP ATRs away
+        stop         = min(max(five_bar_low, atr_stop), entry - MIN_ATR_STOP * atr)
         risk         = entry - stop
 
         if risk <= 0 or risk > entry * MAX_STOP_PCT:
@@ -1896,10 +1932,15 @@ def run_agent():
     skipped_earn   = 0
     skipped_port   = 0
     skipped_corr   = 0
+    open_signals   = get_open_signal_symbols()
+    skipped_open   = 0
 
-    print(f"\nScanning {len(stocks)} stocks...")
+    print(f"\nScanning {len(stocks)} stocks ({len(open_signals)} with an open signal are left out)...")
 
     for symbol in stocks:
+        if symbol.replace(".NS", "") in open_signals:
+            skipped_open += 1
+            continue
         time.sleep(0.8)
         theme = sector_map.get(symbol, "OTHER")
 
@@ -1942,7 +1983,8 @@ def run_agent():
 
     print(f"\n{'='*55}")
     print(f"Scanned:{len(stocks)} Fund❌:{skipped_fund} Sector❌:{skipped_sec} "
-          f"Earn❌:{skipped_earn} Port❌:{skipped_port} Corr❌:{skipped_corr} ✅:{len(picks)}")
+          f"Earn❌:{skipped_earn} Port❌:{skipped_port} Corr❌:{skipped_corr} "
+          f"Open:{skipped_open} ✅:{len(picks)}")
     print(f"{'='*55}")
 
     if not picks:
@@ -2048,7 +2090,8 @@ def run_agent():
         f"Breadth: {breadth_label} ({breadth}%)\n"
         f"Hot    : {hot_str}\n"
         f"Portfolio: {pos_str} | Heat: {total_heat:.0%}\n"
-        f"Quality: {len(regular_picks)} setups | Momentum: {len(momentum_only)} alerts"
+        f"Open signals: {len(open_signals)} (not re-sent)\n"
+        f"Quality: {len(regular_picks)} new setups | Momentum: {len(momentum_only)} alerts"
         f"{bear_warn}"
         f"{claude_summary}"
     )

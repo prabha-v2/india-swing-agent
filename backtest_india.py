@@ -9,6 +9,7 @@ Usage:
     python backtest_india.py --symbols TCS INFY HDFCBANK  # specific symbols (no .NS needed)
     python backtest_india.py --days 365                   # 1-year lookback
     python backtest_india.py --partial-r 2 --trail-atr 3  # try other exit parameters
+    python backtest_india.py --min-atr-stop 0             # stop at the 5-day low only (the old rule)
 
 Note: score_bar() is a simplified copy of the live scorer (no candle-quality, overextension
 or hot-sector terms), so its scores run a little lower than live ones. Treat the score-bar
@@ -30,8 +31,9 @@ import exits
 
 # Keep in step with india_swing_agent.py
 SCORE_THRESHOLD     = 28
-SETUP_THRESHOLD_ADJ = {"EMA20 Pullback": 2, "Trend Continuation": 2}
+SETUP_THRESHOLD_ADJ = {"EMA20 Pullback": 2, "Trend Continuation": 2, "Volume Breakout": 2}
 MAX_ATR_STOP        = 2.0
+MIN_ATR_STOP        = 1.0
 MAX_HOLD_BARS       = 21     # ~30 calendar days, the live MAX_HOLD_DAYS
 MIN_BARS            = 250
 PARTIAL_R           = exits.PARTIAL_R
@@ -250,7 +252,7 @@ def simulate_trade(df, signal_idx, rule):
 
     five_bar_low = float(df['Low'].iloc[max(signal_idx-5, 0):signal_idx+1].min())
     atr_stop     = entry - (MAX_ATR_STOP * atr)
-    stop         = max(five_bar_low, atr_stop)
+    stop         = min(max(five_bar_low, atr_stop), entry - MIN_ATR_STOP * atr)
     risk         = entry - stop
     if risk <= 0 or risk > entry * 0.10:
         return None
@@ -428,17 +430,20 @@ if __name__ == "__main__":
                         help=f'scale_trail: partial-profit level in R (default: {exits.PARTIAL_R})')
     parser.add_argument('--trail-atr', type=float, default=exits.TRAIL_ATR_MULT,
                         help=f'scale_trail: chandelier distance in ATR (default: {exits.TRAIL_ATR_MULT})')
+    parser.add_argument('--min-atr-stop', type=float, default=MIN_ATR_STOP,
+                        help=f'stop at least this many ATR below entry; 0 = 5-day low only (default: {MIN_ATR_STOP})')
     args = parser.parse_args()
 
     PARTIAL_R      = args.partial_r      # module globals read by simulate_trade
     TRAIL_ATR_MULT = args.trail_atr
+    MIN_ATR_STOP   = args.min_atr_stop
 
     symbols  = list(dict.fromkeys(args.symbols or DEFAULT_SYMBOLS))
     lookback = args.days
     variants = [(OLD_BAR, "3R"), (OLD_BAR, "scale_trail"), (NEW_BAR, "3R"), (NEW_BAR, "scale_trail")]
 
     print(f"🔬 India Backtest: {len(symbols)} symbols | {lookback}d lookback | "
-          f"partial {args.partial_r}R, trail {args.trail_atr}xATR, hold {MAX_HOLD_BARS} bars")
+          f"partial {args.partial_r}R, trail {args.trail_atr}xATR, min stop {args.min_atr_stop}xATR, hold {MAX_HOLD_BARS} bars")
     print(f"Started at {datetime.now().strftime('%H:%M:%S')}\n")
 
     print("Downloading NIFTY reference data...")
