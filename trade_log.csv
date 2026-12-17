@@ -202,3 +202,7 @@ date,symbol,theme,setup,score,entry,stop,target,qty,invested,risk_inr,reward_inr
 2026-12-16,LT,INFRA,Squeeze Breakout,32,4324.8,4198.21,4514.68,69,298411,8734,13102,1.5,Positive,Yes,,,,,,scale_trail,,4198.21,
 2026-12-16,MPHASIS,IT,EMA20 Pullback,30,2458.8,2390.1,2561.85,122,299974,8381,12572,1.5,Neutral,No,,,,,,scale_trail,,2390.1,
 2026-12-17,RKFORGE,AUTO,Volume Breakout,33,909.45,849.8,998.93,251,228272,14972,22458,1.5,Positive,No,,,,,,scale_trail,,849.8,
+2026-12-17,MINDACORP,AUTO,ATH Breakout,28,797.0,745.63,874.06,291,231927,14949,22424,1.5,Positive,Yes,,,,,,scale_trail,,745.63,
+2026-12-17,GRANULES,PHARMA,Squeeze Breakout,29,849.35,820.15,893.15,353,299821,10308,15461,1.5,Positive,Yes,,,,,,scale_trail,,820.15,
+2026-12-17,DATAPATTNS,DEFENCE,Volume Breakout,30,5058.0,4601.23,5743.16,32,161856,14617,21925,1.5,Positive,Yes,,,,,,scale_trail,,4601.23,
+2026-12-17,ASTERDM,PHARMA,Volume Breakout,31,858.15,806.06,936.29,287,246289,14951,22426,1.5,Slightly Positive,No,,,,,,scale_trail,,806.06,
