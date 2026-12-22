@@ -209,3 +209,4 @@ date,symbol,theme,setup,score,entry,stop,target,qty,invested,risk_inr,reward_inr
 2026-12-18,KPRMILL,OTHER,EMA20 Pullback,32,1257.8,1207.7,1332.95,238,299356,11924,17886,1.5,Neutral,Yes,,,,,,scale_trail,,1207.7,
 2026-12-21,NYKAA,CONSUMP,EMA20 Pullback,31,379.6,367.55,397.68,790,299884,9520,14279,1.5,Positive,No,,,,,,scale_trail,,367.55,
 2026-12-21,DOMS,FMCG,Volume Breakout,31,2487.5,2308.8,2755.55,83,206462,14832,22248,1.5,Positive,Yes,,,,,,scale_trail,,2308.8,
+2026-12-22,HONASA,FMCG,Squeeze Breakout,32,561.7,522.6,620.35,383,215131,14975,22463,1.5,Positive,Yes,,,,,,scale_trail,,522.6,
